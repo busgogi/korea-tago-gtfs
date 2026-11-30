@@ -1,173 +1,229 @@
 #!/usr/bin/env python3
 """
-server.py — always-on GTFS-RT server (for true live RT, ~30s freshness).
+server.py — always-on GTFS-realtime server.
 
-Use this when GitHub Actions' ~5-min cron isn't fresh enough. Runs on any small
-host (a VM, Fly.io, Render, a Raspberry Pi) with your key in the TAGO_KEY env var.
+Sweeps TAGO in a loop and serves the latest accepted snapshot:
 
-  TAGO_KEY=xxxx python3 server.py --cities 21,22,25 --interval 30 --port 8103
+  TAGO_KEY=xxxx python3 server.py --port 8103
 
-Endpoints:
-  /vehiclePositions.pb   combined GTFS-RT feed (all tracked cities)
-  /city/<code>.pb        per-city feed
-  /status                JSON status
+  /vehiclePositions.pb   combined GTFS-realtime feed
+  /city/<code>.pb        one city
+  /status                JSON: counts, call usage, age of the snapshot
+  /gtfs.zip              the static feed, if feed/gtfs.zip exists
 
-NO KEY -> exits with a message. Data © 국토교통부 / TAGO via data.go.kr (NOTICE.md).
+How fresh the feed is depends on your call allowance, not on this program: every
+sweep costs one call per route in service, and sweeps are spaced so the daily
+budget (`daily_call_budget` in config.yml) lasts all day. Positions refreshed
+every minute for a 120-route city need about 170,000 calls a day; the default
+10,000 buys one sweep roughly every 15-20 minutes. --interval sets the shortest
+gap between sweeps.
+
+A sweep that fails is not served: the previous snapshot stays up with its
+original timestamps, so consumers can see its age and discard it.
+
+Cities come from config.yml (or --cities). The static index (feed/route_index.json)
+is re-read whenever build_static.py replaces it.
+Data © 국토교통부 / TAGO via data.go.kr (NOTICE.md).
 """
 
 import argparse
+import email.utils
+import gzip
+import hashlib
 import json
 import logging
 import os
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
-import tago  # noqa: E402
-import match  # noqa: E402
+import config
+import match
+import rt
+import tago
 
 log = logging.getLogger("tago-server")
 
-FEED_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "feed")
 
+class Feed:
+    """The latest accepted snapshot, already encoded."""
 
-def _entity(code, v, now):
-    """Build one FeedEntity from a swept vehicle, reusing its attached binding."""
-    eid = v["plate"] or f"{v['route_id']}_{v['stop_id']}"
-    b = v.get("bind")
-    return tago.build_vehicle_pb(
-        entity_id=f"{code}_{eid}", lat=v["lat"], lng=v["lon"],
-        route_id=v["route_id"], plate=v["plate"],
-        timestamp=int(now), stop_id=v["stop_id"],
-        trip_id=(b["trip_id"] if b else ""),
-        direction_id=(b["direction_id"] if b else None),
-        stop_sequence=(b["stop_sequence"] if b else None))
-
-
-class CityPoller:
-    def __init__(self, code, name, key, index):
-        self.code, self.name, self.key, self.index = code, name, key, index
+    def __init__(self):
         self.lock = threading.Lock()
-        self.vehicles, self.feed_pb = [], b""
-        self.routes = 0
-        self.polls = 0
-        self.last_poll = 0
-        self.bound = 0
-        # Per-vehicle last (direction, stop_sequence) — continuity breaks the
-        # both-directions tie that a single snapshot can't. Continuous polling
-        # makes this reliable here in a way the 10-min cron build can't match.
-        self.track = {}
+        self.files = {}
+        self.status = {"note": "no sweep completed yet"}
+        self.last_error = ""
 
-    def poll(self):
-        vehicles, n_routes = tago.sweep_city(self.code, self.key)
-        now = time.time()
-        ents, bound = [], 0
-        for v in vehicles:
-            prev = self.track.get(v["plate"]) if v["plate"] else None
-            b = match.bind(v["route_id"], v["stop_id"], self.index, prev=prev)
-            v["bind"] = b
-            if b:
-                bound += 1
-                if v["plate"]:
-                    self.track[v["plate"]] = (b["direction_id"], b["stop_sequence"])
-            ents.append(_entity(self.code, v, now))
+    def publish(self, files, status):
+        """Store a snapshot. Bodies are hashed and gzipped once, not per request."""
+        modified = email.utils.formatdate(status["generated_at"], usegmt=True)
+        prepared = {
+            path: {
+                "raw": data,
+                "gzip": gzip.compress(data, 6, mtime=0),
+                "etag": f'"{hashlib.sha256(data).hexdigest()[:32]}"',
+                "modified": modified,
+            }
+            for path, data in files.items()
+        }
         with self.lock:
-            self.vehicles = vehicles
-            self.routes = n_routes
-            self.bound = bound
-            self.feed_pb = tago.build_feed(ents, now)
-            self.polls += 1
-            self.last_poll = now
-        log.info("[%s/%d] %d vehicles / %d routes / %d trip-bound", self.name,
-                 self.code, len(vehicles), n_routes, bound)
+            self.files, self.status, self.last_error = prepared, status, ""
+
+    def get(self, path):
+        with self.lock:
+            return self.files.get(path)
+
+
+class Sweeper(threading.Thread):
+    def __init__(self, client, cfg, feed, min_interval):
+        super().__init__(daemon=True)
+        self.client, self.cfg, self.feed, self.min_interval = client, cfg, feed, min_interval
+        self.index_path = os.path.join(config.FEED_DIR, "route_index.json")
+        self.state_path = os.path.join(config.FEED_DIR, "state.json")
+        self.index, self.index_mtime = None, None
+        self.state = rt.load_state(self.state_path)
+
+    def reload_index(self):
+        try:
+            mtime = os.path.getmtime(self.index_path)
+        except OSError:
+            mtime = None
+        if mtime != self.index_mtime:
+            self.index, self.index_mtime = match.load_index(self.index_path), mtime
+            if self.index is None:
+                log.warning(
+                    "no usable %s — serving route-only vehicles; run build_static.py",
+                    self.index_path,
+                )
+            else:
+                log.info("static index loaded: %d routes", len(self.index.get("routes", {})))
+
+    def once(self):
+        """Run one sweep if due. Returns seconds to wait before trying again."""
+        self.reload_index()
+        now = time.time()
+        routes = rt.plan(self.client, self.cfg, self.index, now)
+        needed = rt.calls_needed(routes)
+        ok, reason, interval = rt.due(self.cfg, self.state, now, needed)
+        if not ok:
+            log.info("no sweep: %s", reason)
+            return max(self.min_interval, min(300.0, interval / 4 or 300.0))
+        snapshot = rt.sweep(self.client, self.cfg, self.index, self.state, routes=routes)
+        names = {int(c): v.get("name") for c, v in (self.index or {}).get("cities", {}).items()}
+        doc = rt.status(snapshot, self.cfg, self.state, names, self.index)
+        self.feed.publish(rt.encode(snapshot), doc)
+        rt.save_state(self.state_path, self.state)
+        log.info(
+            "sweep: %d vehicles (%d on a trip) in %ds, %d calls today",
+            doc["total_vehicles"],
+            doc["trip_bound"],
+            doc["sweep_seconds"],
+            doc["calls_today"],
+        )
+        return max(self.min_interval, interval)
+
+    def run(self):
+        while True:
+            try:
+                wait = self.once()
+            except tago.TagoQuotaError as e:
+                self.state["calls"] = int(self.cfg["daily_call_budget"])
+                self.feed.last_error = str(e)
+                log.error("allowance exhausted; keeping the last snapshot: %s", e)
+                wait = 600
+            except (tago.TagoError, rt.SweepRejected) as e:
+                self.feed.last_error = str(e)
+                log.error("sweep rejected; keeping the last snapshot: %s", e)
+                wait = max(self.min_interval, 60)
+            except Exception:  # keep the loop alive on anything unexpected
+                log.exception("unexpected error in sweep loop")
+                wait = 60
+            time.sleep(wait)
 
 
 class Handler(BaseHTTPRequestHandler):
-    pollers = {}
+    feed = None
 
     def do_GET(self):
-        path = self.path.rstrip("/") or "/"
+        self._serve(body=True)
+
+    def do_HEAD(self):
+        self._serve(body=False)
+
+    def _serve(self, body):
+        path = self.path.split("?", 1)[0].rstrip("/") or "/"
         if path == "/":
-            self._text(200, self._index())
-        elif path in ("/vehiclePositions", "/vehiclePositions.pb"):
-            self._pb(self._combined())
-        elif path == "/status":
-            self._json(self._status())
-        elif path.startswith("/city/"):
+            return self._send(200, "text/plain; charset=utf-8", self._index().encode(), body)
+        if path == "/status":
+            with self.feed.lock:
+                doc = dict(self.feed.status, last_error=self.feed.last_error)
+            if "generated_at" in doc:
+                doc["age_seconds"] = int(time.time() - doc["generated_at"])
+            return self._send(
+                200,
+                "application/json",
+                json.dumps(doc, ensure_ascii=False, indent=2).encode(),
+                body,
+            )
+        if path == "/gtfs.zip":
             try:
-                code = int(path.split("/")[2].replace(".pb", ""))
-            except (IndexError, ValueError):
-                return self._text(404, "Use /city/<code>")
-            p = self.pollers.get(code)
-            if not p:
-                return self._text(404, f"City {code} not tracked")
-            with p.lock:
-                self._pb(p.feed_pb)
-        else:
-            self._text(404, "Not found")
-
-    def _combined(self):
-        now = time.time()
-        ents = []
-        for p in self.pollers.values():
-            with p.lock:
-                for v in p.vehicles:
-                    ents.append(_entity(p.code, v, now))
-        return tago.build_feed(ents, now)
-
-    def _status(self):
-        return {str(p.code): {"name": p.name, "vehicles": len(p.vehicles),
-                              "routes": p.routes, "trip_bound": p.bound,
-                              "polls": p.polls, "last_poll": int(p.last_poll)}
-                for p in self.pollers.values()}
+                with open(os.path.join(config.FEED_DIR, "gtfs.zip"), "rb") as f:
+                    return self._send(200, "application/zip", f.read(), body)
+            except OSError:
+                return self._send(404, "text/plain; charset=utf-8", b"no static feed built", body)
+        key = {"/vehiclePositions": "vehiclePositions.pb"}.get(path, path.lstrip("/"))
+        item = self.feed.get(key)
+        if item is None:
+            return self._send(404, "text/plain; charset=utf-8", b"Not found", body)
+        validators = {"ETag": item["etag"], "Last-Modified": item["modified"]}
+        if self.headers.get("If-None-Match") == item["etag"] or (
+            not self.headers.get("If-None-Match")
+            and self.headers.get("If-Modified-Since") == item["modified"]
+        ):
+            return self._send(304, "application/x-protobuf", b"", False, validators)
+        if "gzip" in self.headers.get("Accept-Encoding", ""):
+            validators["Content-Encoding"] = "gzip"
+            return self._send(200, "application/x-protobuf", item["gzip"], body, validators)
+        self._send(200, "application/x-protobuf", item["raw"], body, validators)
 
     def _index(self):
-        rows = [f"  /city/{c:<6d} {p.name:14s} {len(p.vehicles):>5d} veh"
-                for c, p in sorted(self.pollers.items())]
-        return ("TAGO GTFS-RT — South Korea\n\n"
-                "  /vehiclePositions.pb  combined feed\n"
-                "  /city/<code>.pb       per-city feed\n"
-                "  /status               JSON\n\nCities:\n" + "\n".join(rows) +
-                "\n\nData © 국토교통부 / TAGO via data.go.kr\n")
+        with self.feed.lock:
+            paths = sorted(self.feed.files)
+        return (
+            "TAGO GTFS-realtime — South Korea\n\n"
+            + "".join(f"  /{p}\n" for p in paths)
+            + "  /status\n  /gtfs.zip\n\nData © 국토교통부 / TAGO via data.go.kr\n"
+        )
 
-    def _pb(self, data):
-        self._send(200, "application/x-protobuf", data)
-
-    def _text(self, code, text):
-        self._send(code, "text/plain; charset=utf-8", text.encode("utf-8"))
-
-    def _json(self, obj):
-        self._send(200, "application/json",
-                   json.dumps(obj, ensure_ascii=False, indent=2).encode("utf-8"))
-
-    def _send(self, code, ctype, data):
+    def _send(self, code, ctype, data, body, extra=None):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
+        if code != 304:
+            self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Vary", "Accept-Encoding")
+        for name, value in (extra or {}).items():
+            self.send_header(name, value)
         self.end_headers()
-        self.wfile.write(data)
+        if body:
+            self.wfile.write(data)
 
-    def log_message(self, *a):
+    def log_message(self, *args):
         pass
 
 
-def poll_loop(pollers, interval):
-    while True:
-        for p in pollers.values():
-            try:
-                p.poll()
-            except Exception as e:  # keep the loop alive
-                log.error("[%s] poll error: %s", p.code, e)
-        time.sleep(interval)
-
-
 def main():
-    ap = argparse.ArgumentParser(description="TAGO GTFS-RT always-on server")
+    ap = argparse.ArgumentParser(description="TAGO GTFS-realtime always-on server")
     ap.add_argument("--port", type=int, default=8103)
-    ap.add_argument("--interval", type=int, default=30, help="poll seconds")
-    ap.add_argument("--cities", default="", help="comma codes (default: 8 metros)")
+    ap.add_argument(
+        "--interval",
+        type=int,
+        default=30,
+        help="shortest gap between sweeps, seconds (the call budget may lengthen it)",
+    )
+    ap.add_argument("--cities", default="", help="comma-separated codes (default: config.yml)")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 
@@ -175,28 +231,21 @@ def main():
     if not key:
         log.error("No TAGO_KEY set. Export your data.go.kr key: TAGO_KEY=xxxx")
         return 1
+    cfg = config.load()
+    if args.cities:
+        cfg["cities"] = [int(c) for c in args.cities.split(",") if c.strip()]
 
-    codes = ([int(c) for c in args.cities.split(",") if c.strip()]
-             if args.cities else tago.METRO_CITIES)
-    names = dict(tago.METRO_NAMES)
-    if any(c not in names for c in codes):
-        for c in tago.get_city_codes(key):
-            try:
-                names[int(c["citycode"])] = c["cityname"]
-            except (KeyError, ValueError, TypeError):
-                pass
-
-    index = match.load_index(os.path.join(FEED_DIR, "route_index.json"))
-    if not index:
-        log.warning("No feed/route_index.json — run build_static.py first for "
-                    "trip binding; serving route-only until then.")
-    pollers = {c: CityPoller(c, names.get(c, f"City_{c}"), key, index) for c in codes}
-    Handler.pollers = pollers
-    threading.Thread(target=poll_loop, args=(pollers, args.interval),
-                     daemon=True).start()
-    log.info("Serving GTFS-RT on :%d (%d cities, %ds poll)",
-             args.port, len(pollers), args.interval)
-    HTTPServer(("0.0.0.0", args.port), Handler).serve_forever()
+    feed = Feed()
+    Handler.feed = feed
+    client = tago.Client(key, cfg["max_requests_per_second"])
+    Sweeper(client, cfg, feed, args.interval).start()
+    log.info(
+        "Serving on :%d — cities %s, budget %d calls/day",
+        args.port,
+        cfg["cities"],
+        cfg["daily_call_budget"],
+    )
+    ThreadingHTTPServer(("0.0.0.0", args.port), Handler).serve_forever()
 
 
 if __name__ == "__main__":

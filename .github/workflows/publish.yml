@@ -1,31 +1,34 @@
 name: publish-gtfs-rt
 
-# Builds the GTFS-RT feed from TAGO and publishes it to the `gh-pages` branch.
+# Builds a GTFS-realtime snapshot from TAGO and publishes it to `gh-pages`.
 #
-# BRING YOUR OWN KEY: this does nothing until you add a repo secret named
-# TAGO_KEY (Settings > Secrets and variables > Actions) holding a data.go.kr
-# service key you registered yourself. With no secret, build_rt.py exits 0 and
-# the publish step is skipped — the repo publishes nothing on anyone else's key.
+# BRING YOUR OWN KEY: nothing happens until you add a repo secret named TAGO_KEY
+# (Settings > Secrets and variables > Actions) holding a data.go.kr service key you
+# registered yourself. With no secret the build exits 0 and nothing is published.
 #
-# NOTE: GitHub Actions cron runs at most every ~5 min and drifts under load.
-# Good enough for a near-live snapshot; for true <=30s RT run server.py on a
-# small always-on host instead (see README).
+# THIS IS A SNAPSHOT, NOT A LIVE FEED. GitHub may start scheduled runs late or drop
+# them, GitHub Pages caches files for 10 minutes, and a default data.go.kr key
+# (10,000 calls a day) only buys a sweep of one small city every 15-20 minutes —
+# build_rt.py skips runs that would overspend it. Consumers that discard positions
+# older than a few minutes will discard these. For live data run server.py on an
+# always-on host with a raised allowance (see README).
 
 on:
   schedule:
-    - cron: "*/10 * * * *"   # ~every 10 min (snapshot). Tighten toward */5 if you like.
-  workflow_dispatch: {}       # manual run button
+    - cron: "*/15 * * * *"
+  workflow_dispatch: {}
 
 permissions:
   contents: write             # to push the feed to gh-pages
 
 concurrency:
-  group: publish
-  cancel-in-progress: true
+  group: publish-rt           # not shared with the static job: a queued run of one
+  cancel-in-progress: false   # workflow must never cancel the other
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -33,24 +36,14 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build GTFS-RT feed
+      - name: Fetch the static index and sweep state from gh-pages
+        run: scripts/pages.sh fetch feed route_index.json state.json
+
+      - name: Build GTFS-realtime feed
         env:
           TAGO_KEY: ${{ secrets.TAGO_KEY }}
         run: python3 build_rt.py
 
-      - name: Publish feed to gh-pages (additive — keeps gtfs.zip)
+      - name: Publish to gh-pages
         if: ${{ hashFiles('feed/vehiclePositions.pb') != '' }}
-        run: |
-          set -e
-          git config user.name  "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          mkdir -p /tmp/out && cp -r feed/* /tmp/out/
-          git fetch origin gh-pages || true
-          git checkout gh-pages 2>/dev/null || git checkout --orphan gh-pages
-          # overlay only the RT artifacts; do NOT wipe (preserves gtfs.zip from the static job)
-          cp -r /tmp/out/* .
-          echo "TAGO GTFS-RT — data (c) 국토교통부 / TAGO via data.go.kr" > README.md
-          touch .nojekyll
-          git add -A vehiclePositions.pb city status.json README.md .nojekyll
-          git commit -m "rt update $(date -u +%Y-%m-%dT%H:%M:%SZ)" || { echo "no change"; exit 0; }
-          git push origin gh-pages
+        run: scripts/pages.sh publish feed vehiclePositions.pb city status.json state.json

@@ -1,46 +1,42 @@
 name: publish-gtfs-static
 
-# Builds GTFS static (gtfs.zip) from TAGO and publishes it to gh-pages, daily.
+# Builds GTFS static (gtfs.zip) plus the index the realtime job needs
+# (route_index.json) from TAGO and publishes both to gh-pages, daily.
 # BRING YOUR OWN KEY: needs the TAGO_KEY repo secret; no secret -> no-op.
-# Static changes slowly, so once a day is plenty (and gentle on a free-tier quota).
+# The build refuses to publish (exit 1) if TAGO was failing or the route count
+# collapsed against the previous build, so a bad day cannot replace a good feed.
 
 on:
   schedule:
-    - cron: "17 18 * * *"   # 18:17 UTC ~= 03:17 KST daily
+    - cron: "17 18 * * *"   # 18:17 UTC = 03:17 KST daily
   workflow_dispatch: {}
 
 permissions:
   contents: write
 
 concurrency:
-  group: publish          # share with the RT job so gh-pages pushes don't race
+  group: publish-static
   cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Fetch the previous index from gh-pages (for the collapse guard)
+        run: scripts/pages.sh fetch feed route_index.json
 
       - name: Build GTFS static
         env:
           TAGO_KEY: ${{ secrets.TAGO_KEY }}
         run: python3 build_static.py
 
-      - name: Publish gtfs.zip to gh-pages (additive)
+      - name: Publish to gh-pages
         if: ${{ hashFiles('feed/gtfs.zip') != '' }}
-        run: |
-          set -e
-          git config user.name  "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          cp feed/gtfs.zip /tmp/gtfs.zip
-          git fetch origin gh-pages || true
-          git checkout gh-pages 2>/dev/null || git checkout --orphan gh-pages
-          cp /tmp/gtfs.zip gtfs.zip
-          touch .nojekyll
-          git add -A gtfs.zip .nojekyll
-          git commit -m "static update $(date -u +%Y-%m-%dT%H:%M:%SZ)" || { echo "no change"; exit 0; }
-          git push origin gh-pages
+        run: scripts/pages.sh publish feed gtfs.zip route_index.json static_status.json

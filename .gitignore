@@ -9,3 +9,6 @@ __pycache__/
 *api_key*
 *.key
 .env
+
+# tooling
+.ruff_cache/

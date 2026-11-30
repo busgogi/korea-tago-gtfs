@@ -1,261 +1,287 @@
 """
-TAGO National BIS → GTFS-RT core — South Korea.
+tago.py — client for the TAGO national bus API (apis.data.go.kr/1613000).
 
-Shared helpers: API key resolution (env first, then file), the TAGO API client,
-and a dependency-free GTFS-RT protobuf builder. Imported by build_rt.py (one-shot,
-CI-friendly) and server.py (always-on).
+Design rule: a failed request is never reported as "no data". Every call either
+returns rows or raises, so callers can refuse to publish a feed built from an
+outage. Transport errors and server hiccups are retried; a rejected key or an
+exhausted daily allowance is raised at once.
 
 KEY RESOLUTION (in order):
-  1. env  TAGO_KEY           <- GitHub Actions secret / container env (recommended)
-  2. file ~/.config/tago/api_key                    <- local dev only
-
-If NO key is found, callers should treat it as a clean no-op (exit 0), so a fork
-with no secret configured publishes nothing rather than failing.
+  1. env  TAGO_KEY                 <- GitHub Actions secret / container env
+  2. file ~/.config/tago/api_key   <- local development
+With no key, callers no-op (exit 0): a fork without the secret publishes nothing.
 
 Data © Ministry of Land, Infrastructure and Transport (국토교통부) / TAGO,
 via data.go.kr. License: 이용허락범위 제한 없음 (no use restriction). See NOTICE.md.
 """
 
+import collections
+import http.client
 import json
 import os
-import struct
+import re
+import threading
 import time
-import urllib.request
 import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
-API_BASE = "http://apis.data.go.kr/1613000"
+API_BASE = "https://apis.data.go.kr/1613000"
+USER_AGENT = "korea-tago-gtfs (GTFS bridge for TAGO open data)"
 KEY_FILE = os.path.expanduser("~/.config/tago/api_key")
 
-# Major metro cities (default build set). Full list of 132 via get_city_codes().
-# South Korea bounding box (incl. Jeju, Ulleungdo/Dokdo). Positions outside this
-# are TAGO sentinels (e.g. 30.0,125.0 for buses without a GPS fix) — dropped.
+# The three data.go.kr datasets this project calls (each has its own allowance).
+LOCATIONS = "BusLcInfoInqireService"  # 국토교통부_(TAGO)_버스위치정보
+ROUTES = "BusRouteInfoInqireService"  # 국토교통부_(TAGO)_버스노선정보
+STOPS = "BusSttnInfoInqireService"  # 국토교통부_(TAGO)_버스정류소정보
+
+# South Korea incl. Jeju and Ulleungdo/Dokdo. TAGO reports buses without a fix at
+# sentinel coordinates such as (30.0, 125.0); anything outside this box is dropped.
 KR_BBOX = (32.5, 39.0, 124.0, 132.5)  # lat_min, lat_max, lon_min, lon_max
 
-METRO_CITIES = [21, 22, 23, 24, 25, 26, 12, 39]
 METRO_NAMES = {
-    12: "Sejong", 21: "Busan", 22: "Daegu", 23: "Incheon",
-    24: "Gwangju", 25: "Daejeon", 26: "Ulsan", 39: "Jeju",
+    12: "Sejong",
+    21: "Busan",
+    22: "Daegu",
+    23: "Incheon",
+    24: "Gwangju",
+    25: "Daejeon",
+    26: "Ulsan",
+    39: "Jeju",
 }
+
+# data.go.kr result codes (returnReasonCode / resultCode).
+_OK = {"00", "0"}
+_NO_DATA = {"03", "3"}
+_AUTH = {"20", "21", "30", "31", "32", "33"}
+_QUOTA = {"22"}
+
+
+class TagoError(Exception):
+    """A request failed after retries (transport, server, or malformed reply)."""
+
+
+class TagoAuthError(TagoError):
+    """The key was rejected: unknown, expired, or not subscribed to the dataset."""
+
+
+class TagoQuotaError(TagoError):
+    """The daily call allowance for the dataset is used up."""
 
 
 def resolve_key():
     """Return the TAGO service key, or None if not configured (caller no-ops)."""
     key = os.environ.get("TAGO_KEY", "").strip()
-    if key:
-        return key
-    try:
-        with open(KEY_FILE) as f:
-            return f.read().strip() or None
-    except FileNotFoundError:
-        return None
+    if not key:
+        try:
+            with open(KEY_FILE, encoding="utf-8") as f:
+                key = f.read().strip()
+        except FileNotFoundError:
+            return None
+    # The portal shows an "encoded" and a "decoded" key; accept either.
+    return urllib.parse.unquote(key) if "%" in key else (key or None)
 
 
-# ── GTFS-RT protobuf (hand-rolled, no protoc / gtfs-realtime-bindings needed) ──
-
-def _varint(value):
-    buf = []
-    while value > 0x7F:
-        buf.append((value & 0x7F) | 0x80)
-        value >>= 7
-    buf.append(value & 0x7F)
-    return bytes(buf)
+def in_korea(lat, lon):
+    return KR_BBOX[0] <= lat <= KR_BBOX[1] and KR_BBOX[2] <= lon <= KR_BBOX[3]
 
 
-def _field(fnum, wtype, data):
-    return _varint((fnum << 3) | wtype) + data
+def rows(body):
+    """Normalise TAGO's `items` (absent, "", one dict, or a list) to a list."""
+    items = (body or {}).get("items")
+    if not isinstance(items, dict):
+        return []
+    item = items.get("item", [])
+    return [item] if isinstance(item, dict) else list(item or [])
 
 
-def _string(fnum, val):
-    enc = val.encode("utf-8")
-    return _field(fnum, 2, _varint(len(enc)) + enc)
+def _raise_for_code(code, message, endpoint):
+    detail = f"{endpoint}: result code {code} {message}".strip()
+    if code in _AUTH:
+        raise TagoAuthError(detail)
+    if code in _QUOTA:
+        raise TagoQuotaError(detail)
+    raise TagoError(detail)
 
 
-def _uint(fnum, val):
-    return _field(fnum, 0, _varint(val))
+def parse_response(raw, endpoint=""):
+    """Return the `body` dict of a TAGO reply, or raise TagoError.
 
-
-def _float(fnum, val):
-    return _field(fnum, 5, struct.pack("<f", val))
-
-
-def _msg(fnum, data):
-    return _field(fnum, 2, _varint(len(data)) + data)
-
-
-def build_vehicle_pb(entity_id, lat, lng, route_id, plate, timestamp, stop_id="",
-                     trip_id="", direction_id=None, stop_sequence=None):
-    """One FeedEntity carrying a VehiclePosition.
-
-    TripDescriptor fields: trip_id=1, route_id=5, direction_id=6.
-    VehiclePosition fields: trip=1, position=2, current_stop_sequence=3,
-    timestamp=5, stop_id=7, vehicle=8. trip_id/direction_id/stop_sequence are
-    filled when the keyless binder (match.py) identifies the directional trip;
-    otherwise the vehicle carries route_id only.
+    Errors arrive either as JSON with a non-zero resultCode or as an XML
+    envelope (even when JSON was requested), so both are handled.
     """
-    pos = _float(1, lat) + _float(2, lng)
-    trip = b""
-    if trip_id:
-        trip += _string(1, trip_id)
-    if route_id:
-        trip += _string(5, route_id)
-    if direction_id is not None:
-        trip += _uint(6, int(direction_id))
-    veh = _string(1, entity_id)
-    if plate:
-        veh += _string(2, plate) + _string(3, plate)  # id + label
-    vp = _msg(2, pos) + _msg(8, veh)
-    if trip:
-        vp += _msg(1, trip)
-    if stop_sequence is not None:
-        vp += _uint(3, int(stop_sequence))  # current_stop_sequence (uint32)
-    if stop_id:
-        vp += _string(7, stop_id)           # stop_id (field 7, not 3)
-    if timestamp:
-        vp += _uint(5, int(timestamp))
-    return _string(1, entity_id) + _msg(4, vp)
-
-
-def build_feed(entities, ts):
-    """Complete GTFS-RT FeedMessage (header + entities)."""
-    header = _string(1, "2.0") + _uint(2, 2) + _uint(3, int(ts))  # incrementality FULL_DATASET
-    msg = _msg(1, header)
-    for e in entities:
-        msg += _msg(2, e)
-    return msg
-
-
-# ── TAGO API ──────────────────────────────────────────────────────────
-
-def tago_get(endpoint, params, key, timeout=15):
-    """GET a TAGO endpoint; return response.body dict or None."""
-    params = dict(params)
-    params["serviceKey"] = key
-    params["_type"] = "json"
-    qs = "&".join(f"{k}={urllib.request.quote(str(v))}" for k, v in params.items())
-    url = f"{API_BASE}/{endpoint}?{qs}"
-    req = urllib.request.Request(url, headers={"Accept": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read())
-            return data.get("response", {}).get("body", {})
-    except (urllib.error.URLError, json.JSONDecodeError, ValueError):
-        return None
+        data = json.loads(raw)
+    except ValueError:
+        text = raw[:2000].decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)[:2000]
+        code = re.search(r"<(?:returnReasonCode|resultCode)>\s*(\d+)", text)
+        msg = re.search(r"<(?:returnAuthMsg|resultMsg)>\s*([^<]+)", text)
+        if code:
+            _raise_for_code(code.group(1), msg.group(1) if msg else "", endpoint)
+        raise TagoError(f"{endpoint}: reply is not JSON ({text[:80]!r})") from None
+    response = data.get("response") if isinstance(data, dict) else None
+    if not isinstance(response, dict):
+        raise TagoError(f"{endpoint}: reply has no `response` object")
+    header = response.get("header") or {}
+    code = str(header.get("resultCode", "00"))
+    if code in _NO_DATA:
+        return {}
+    if code not in _OK:
+        _raise_for_code(code, str(header.get("resultMsg", "")), endpoint)
+    body = response.get("body")
+    return body if isinstance(body, dict) else {}
 
 
-def get_city_codes(key):
-    body = tago_get("BusLcInfoInqireService/getCtyCodeList", {"numOfRows": 200}, key)
-    if not body:
-        return []
-    items = body.get("items", {})
-    if isinstance(items, str):
-        return []
-    return items.get("item", [])
+class _Pacer:
+    """Spaces request starts at least 1/max_per_second apart, across threads."""
+
+    def __init__(self, max_per_second):
+        self.gap = 1.0 / max(0.1, float(max_per_second))
+        self.lock = threading.Lock()
+        self.next_slot = 0.0
+
+    def wait(self):
+        with self.lock:
+            now = time.monotonic()
+            slot = max(now, self.next_slot)
+            self.next_slot = slot + self.gap
+        if slot > now:
+            time.sleep(slot - now)
 
 
-def get_routes(city_code, key, throttle=0.1):
-    """All routes for a city (paged)."""
-    routes, page = [], 1
-    while True:
-        body = tago_get("BusRouteInfoInqireService/getRouteNoList",
-                        {"cityCode": city_code, "numOfRows": 100, "pageNo": page}, key)
-        if not body:
-            break
-        total = body.get("totalCount", 0)
-        items = body.get("items", {})
-        if isinstance(items, str) or not items:
-            break
-        page_items = items.get("item", [])
-        if isinstance(page_items, dict):
-            page_items = [page_items]
-        routes.extend(page_items)
-        if len(routes) >= total:
-            break
-        page += 1
-        time.sleep(throttle)
-    return routes
+class Client:
+    """Thread-safe TAGO client with pacing, retries and per-dataset call counts."""
 
+    def __init__(self, key, max_requests_per_second=8, timeout=15, retries=2, opener=None):
+        self.key = key
+        self.timeout = timeout
+        self.retries = retries
+        self.calls = collections.Counter()  # dataset -> requests sent
+        self._pacer = _Pacer(max_requests_per_second)
+        self._lock = threading.Lock()
+        self._open = (opener or urllib.request.build_opener()).open
 
-def _get_paged(endpoint, base_params, key, throttle=0.1):
-    """Generic paged TAGO fetch; returns all `item` rows across pages."""
-    out, page = [], 1
-    while True:
-        p = dict(base_params)
-        p.update({"numOfRows": 100, "pageNo": page})
-        body = tago_get(endpoint, p, key)
-        if not body:
-            break
-        total = body.get("totalCount", 0)
-        items = body.get("items", {})
-        if isinstance(items, str) or not items:
-            break
-        rows = items.get("item", [])
-        if isinstance(rows, dict):
-            rows = [rows]
-        out.extend(rows)
-        if len(out) >= total or not rows:
-            break
-        page += 1
-        time.sleep(throttle)
-    return out
+    # ── transport ────────────────────────────────────────────────────
 
-
-def get_stops(city_code, key, throttle=0.1):
-    """All stops (stations) in a city: nodeid, nodenm, gpslati, gpslong, nodeno."""
-    return _get_paged("BusSttnInfoInqireService/getSttnNoList",
-                      {"cityCode": city_code}, key, throttle)
-
-
-def get_route_stops(city_code, route_id, key, throttle=0.1):
-    """Ordered stops along a route: nodeid, nodeord, updowncd, gpslati, gpslong."""
-    return _get_paged("BusRouteInfoInqireService/getRouteAcctoThrghSttnList",
-                      {"cityCode": city_code, "routeId": route_id}, key, throttle)
-
-
-def get_bus_locations(city_code, route_id, key):
-    """Live bus positions for one route."""
-    body = tago_get("BusLcInfoInqireService/getRouteAcctoBusLcList",
-                    {"cityCode": city_code, "routeId": route_id, "numOfRows": 200}, key)
-    if not body:
-        return []
-    items = body.get("items", {})
-    if isinstance(items, str) or not items:
-        return []
-    buses = items.get("item", [])
-    if isinstance(buses, dict):
-        buses = [buses]
-    return buses
-
-
-def sweep_city(city_code, key, throttle=0.1):
-    """Sweep every route in a city; return (vehicles, route_count).
-
-    Each vehicle: {plate, lat, lon, route_id, route_name, route_type, stop_id, stop_name}.
-    Deduped by plate (a bus appears on one route).
-    """
-    routes = get_routes(city_code, key, throttle)
-    vehicles, seen = [], set()
-    for route in routes:
-        rid = route.get("routeid", "")
-        rname = str(route.get("routeno", ""))
-        rtype = route.get("routetp", "")
-        for bus in get_bus_locations(city_code, rid, key):
+    def get(self, endpoint, params):
+        """GET one TAGO endpoint and return its `body`. Raises TagoError."""
+        query = dict(params)
+        query["serviceKey"] = self.key
+        query["_type"] = "json"
+        url = f"{API_BASE}/{endpoint}?{urllib.parse.urlencode(query)}"
+        request = urllib.request.Request(
+            url, headers={"Accept": "application/json", "User-Agent": USER_AGENT}
+        )
+        dataset = endpoint.split("/", 1)[0]
+        error = None
+        for attempt in range(self.retries + 1):
+            if attempt:
+                time.sleep(min(8.0, 1.5**attempt))
+            self._pacer.wait()
+            with self._lock:
+                self.calls[dataset] += 1
             try:
-                lat, lon = float(bus.get("gpslati", 0)), float(bus.get("gpslong", 0))
-            except (ValueError, TypeError):
+                with self._open(request, timeout=self.timeout) as response:
+                    raw = response.read()
+            except urllib.error.HTTPError as e:
+                if e.code in (401, 403):
+                    raise TagoAuthError(
+                        f"{endpoint}: HTTP {e.code} — key rejected or not subscribed "
+                        f"to this dataset"
+                    ) from None
+                error = (TagoQuotaError if e.code == 429 else TagoError)(
+                    f"{endpoint}: HTTP {e.code}"
+                )
                 continue
-            if lat == 0.0 and lon == 0.0:
+            except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+                # includes timeouts raised while waiting for or reading the reply
+                error = TagoError(f"{endpoint}: {type(e).__name__}: {e}")
                 continue
-            if not (KR_BBOX[0] <= lat <= KR_BBOX[1] and KR_BBOX[2] <= lon <= KR_BBOX[3]):
-                continue  # sentinel / bad GPS outside Korea
-            plate = bus.get("vehicleno", "")
-            if plate and plate in seen:
-                continue
-            if plate:
-                seen.add(plate)
-            vehicles.append({
-                "plate": plate, "lat": lat, "lon": lon,
-                "route_id": rid, "route_name": rname, "route_type": rtype,
-                "stop_id": bus.get("nodeid", ""), "stop_name": bus.get("nodenm", ""),
-            })
-        time.sleep(throttle)  # courtesy rate-limit between route calls
-    return vehicles, len(routes)
+            try:
+                return parse_response(raw, endpoint)
+            except (TagoAuthError, TagoQuotaError):
+                raise
+            except TagoError as e:
+                error = e
+        raise error
+
+    def paged(self, endpoint, params, page_size=500):
+        """All rows of a paged listing. Raises if the listing comes back short."""
+        out, page = [], 1
+        while True:
+            query = dict(params)
+            query.update({"numOfRows": page_size, "pageNo": page})
+            body = self.get(endpoint, query)
+            got = rows(body)
+            out.extend(got)
+            total = int(body.get("totalCount") or 0)
+            if len(out) >= total:
+                return out
+            if not got:
+                raise TagoError(f"{endpoint}: listing stopped at {len(out)} of {total} rows")
+            page += 1
+
+    # ── endpoints ────────────────────────────────────────────────────
+
+    def city_codes(self):
+        """[{citycode, cityname}, ...] for every city TAGO covers."""
+        return self.paged(f"{LOCATIONS}/getCtyCodeList", {})
+
+    def routes(self, city):
+        """Routes of a city: routeid, routeno, routetp, start/end stop names and,
+        for most cities, startvehicletime / endvehicletime (first / last bus)."""
+        return self.paged(f"{ROUTES}/getRouteNoList", {"cityCode": city}, page_size=1000)
+
+    def route_info(self, city, route_id):
+        """One route's detail row; adds intervaltime (headway, minutes) where known."""
+        got = rows(self.get(f"{ROUTES}/getRouteInfoIem", {"cityCode": city, "routeId": route_id}))
+        return got[0] if got else {}
+
+    def route_stops(self, city, route_id):
+        """Ordered stops of a route: nodeid, nodenm, nodeno, nodeord, updowncd, gps."""
+        return self.paged(
+            f"{ROUTES}/getRouteAcctoThrghSttnList", {"cityCode": city, "routeId": route_id}
+        )
+
+    def stops(self, city):
+        """Every stop in a city: nodeid, nodenm, nodeno, gpslati, gpslong."""
+        return self.paged(f"{STOPS}/getSttnNoList", {"cityCode": city}, page_size=1000)
+
+    def bus_locations(self, city, route_id):
+        """Live buses on one route: vehicleno, gpslati, gpslong, nodeid, nodeord."""
+        return self.paged(
+            f"{LOCATIONS}/getRouteAcctoBusLcList", {"cityCode": city, "routeId": route_id}
+        )
+
+    # ── bulk helpers ─────────────────────────────────────────────────
+
+    def map_routes(self, fn, route_ids, workers=8):
+        """Run fn(route_id) for many routes in parallel.
+
+        Returns (results, failed): results[route_id] = (value, finished_at) and
+        failed[route_id] = TagoError. A rejected key or an exhausted allowance
+        aborts the whole batch by re-raising.
+        """
+        results, failed = {}, {}
+        route_ids = list(route_ids)
+        if not route_ids:
+            return results, failed
+        fatal = []
+
+        def one(route_id):
+            if fatal:
+                return
+            try:
+                value = fn(route_id)
+                results[route_id] = (value, time.time())
+            except (TagoAuthError, TagoQuotaError) as e:
+                fatal.append(e)
+            except TagoError as e:
+                failed[route_id] = e
+
+        with ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
+            list(pool.map(one, route_ids))
+        if fatal:
+            raise fatal[0]
+        return results, failed

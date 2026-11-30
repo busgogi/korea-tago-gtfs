@@ -1,17 +1,40 @@
-# Which TAGO cities to build into the feed.
-# Codes are TAGO city codes. The 8 defaults below are the major metros.
-# Full list of 132 codes: run  `python3 -c "import sys;sys.path.insert(0,'src');
-#   import tago;print(tago.get_city_codes(tago.resolve_key()))"`  with a key set.
+# Which TAGO cities to build, and how hard to lean on your data.go.kr key.
 #
-# Keep this list small on a free-tier data.go.kr key — each city sweeps every
-# route per cycle, so all 132 will blow a free quota. Start with the metros.
+# Every realtime sweep costs ONE CALL PER ROUTE in service, so the city list and
+# the call budget decide how fresh the feed can be:
+#
+#     seconds between sweeps  =  86,400 x routes / daily_call_budget
+#
+# A default (development) key allows 10,000 calls a day per dataset. That buys a
+# sweep of one ~120-route city every 15-20 minutes — a snapshot, not live data.
+# For live positions (a sweep every minute or two) register a use case on
+# data.go.kr and apply for a larger allowance, then raise daily_call_budget.
+#
+# Routes per city, measured 2026-12: Daejeon 123, Sejong 139, Daegu 232,
+# Busan 303, Incheon 363, Gwangju 367, Ulsan 527, Jeju 986 (3,040 for all eight).
+# List every code:  TAGO_KEY=... python3 -c "import sys; sys.path.insert(0,'src'); \
+#   import tago; [print(c) for c in tago.Client(tago.resolve_key()).city_codes()]"
 
 cities:
-  - 21   # Busan
-  - 22   # Daegu
-  - 23   # Incheon
-  - 24   # Gwangju
-  - 25   # Daejeon
-  - 26   # Ulsan
-  - 12   # Sejong
-  - 39   # Jeju
+  - 25     # Daejeon
+  # - 12   # Sejong
+  # - 22   # Daegu
+  # - 21   # Busan
+  # - 23   # Incheon
+  # - 24   # Gwangju
+  # - 26   # Ulsan
+  # - 39   # Jeju
+
+# Calls per day you may spend on the bus-location dataset. Sweeps are spaced so
+# this lasts the whole (Korean) day; runs that would overspend it are skipped.
+daily_call_budget: 10000
+
+# Routes for which TAGO gives no first/last bus time or no headway:
+#   skip    -> publish the route and its stops, but no trips (nothing is invented)
+#   default -> fill the gap with default_first_bus / default_last_bus /
+#              default_headway_minutes (see src/config.py)
+unknown_service: skip
+
+# schedule_relationship on the frequency-based trips: "unscheduled" follows the
+# GTFS-realtime reference; "omit" leaves the field out for consumers that reject it.
+frequency_trip_relationship: unscheduled
