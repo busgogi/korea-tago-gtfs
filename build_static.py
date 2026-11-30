@@ -18,6 +18,7 @@ NO KEY -> clean no-op (exit 0). Data © 국토교통부 / TAGO via data.go.kr (N
 
 import csv
 import io
+import json
 import math
 import os
 import sys
@@ -86,6 +87,7 @@ def main():
 
     agency, stops_seen = [], {}
     routes, trips, stop_times, shapes, freqs = [], [], [], [], []
+    route_index = {}  # route_id -> [{dir, trip_id, stops:[nodeid,...]}] for RT binding
     today = time.strftime("%Y%m%d")
 
     for code in cities:
@@ -125,6 +127,7 @@ def main():
                 tid = f"{rid}_{d}"
                 shp = f"shp_{rid}_{d}"
                 trips.append([rid, "DAILY", tid, dir_id, shp])
+                dir_stops = []  # ordered nodeids for this direction (RT binding)
                 t = START_SEC
                 prev = None  # (lat, lon) of previous stop
                 for i, row in enumerate(rows, 1):
@@ -141,10 +144,14 @@ def main():
                         dist = _haversine_km(prev[0], prev[1], la, lo)
                         t += max(MIN_HOP, int(dist / NOMINAL_KMH * 3600))
                     stop_times.append([tid, _hms(t), _hms(t), nid, i])
+                    if nid:
+                        dir_stops.append(nid)
                     if la is not None:
                         shapes.append([shp, f"{la:.6f}", f"{lo:.6f}", i])
                         prev = (la, lo)
                 freqs.append([tid, SERVICE_START, SERVICE_END, HEADWAY])
+                route_index.setdefault(rid, []).append(
+                    {"dir": dir_id, "trip_id": tid, "stops": dir_stops})
         print(f"[{code:>4}] {cname:12s} routes+stops gathered")
 
     files = {
@@ -182,8 +189,15 @@ def main():
                    "(이용허락범위: 제한 없음). Trips are frequency-based with nominal "
                    "stop times; TAGO provides no timetable. See NOTICE.md.\n")
 
+    # Sidecar for the RT binder (match.py): lets build_rt/server attach trip_id +
+    # direction + current_stop_sequence with no extra API calls.
+    idx_path = os.path.join(FEED_DIR, "route_index.json")
+    with open(idx_path, "w", encoding="utf-8") as f:
+        json.dump(route_index, f, ensure_ascii=False, separators=(",", ":"))
+
     print(f"\nWrote {out}: {len(stops_seen)} stops, {len(routes)} routes, "
           f"{len(trips)} trips across {len(cities)} cities")
+    print(f"Wrote {idx_path}: {len(route_index)} routes indexed for RT binding")
     return 0
 
 

@@ -82,18 +82,34 @@ def _msg(fnum, data):
     return _field(fnum, 2, _varint(len(data)) + data)
 
 
-def build_vehicle_pb(entity_id, lat, lng, route_id, plate, timestamp, stop_id=""):
-    """One FeedEntity carrying a VehiclePosition."""
+def build_vehicle_pb(entity_id, lat, lng, route_id, plate, timestamp, stop_id="",
+                     trip_id="", direction_id=None, stop_sequence=None):
+    """One FeedEntity carrying a VehiclePosition.
+
+    TripDescriptor fields: trip_id=1, route_id=5, direction_id=6.
+    VehiclePosition fields: trip=1, position=2, current_stop_sequence=3,
+    timestamp=5, stop_id=7, vehicle=8. trip_id/direction_id/stop_sequence are
+    filled when the keyless binder (match.py) identifies the directional trip;
+    otherwise the vehicle carries route_id only.
+    """
     pos = _float(1, lat) + _float(2, lng)
-    trip = _string(5, route_id) if route_id else b""
+    trip = b""
+    if trip_id:
+        trip += _string(1, trip_id)
+    if route_id:
+        trip += _string(5, route_id)
+    if direction_id is not None:
+        trip += _uint(6, int(direction_id))
     veh = _string(1, entity_id)
     if plate:
         veh += _string(2, plate) + _string(3, plate)  # id + label
     vp = _msg(2, pos) + _msg(8, veh)
     if trip:
         vp += _msg(1, trip)
+    if stop_sequence is not None:
+        vp += _uint(3, int(stop_sequence))  # current_stop_sequence (uint32)
     if stop_id:
-        vp += _string(3, stop_id)
+        vp += _string(7, stop_id)           # stop_id (field 7, not 3)
     if timestamp:
         vp += _uint(5, int(timestamp))
     return _string(1, entity_id) + _msg(4, vp)

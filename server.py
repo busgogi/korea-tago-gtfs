@@ -26,37 +26,62 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
 import tago  # noqa: E402
+import match  # noqa: E402
 
 log = logging.getLogger("tago-server")
 
+FEED_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "feed")
+
+
+def _entity(code, v, now):
+    """Build one FeedEntity from a swept vehicle, reusing its attached binding."""
+    eid = v["plate"] or f"{v['route_id']}_{v['stop_id']}"
+    b = v.get("bind")
+    return tago.build_vehicle_pb(
+        entity_id=f"{code}_{eid}", lat=v["lat"], lng=v["lon"],
+        route_id=v["route_id"], plate=v["plate"],
+        timestamp=int(now), stop_id=v["stop_id"],
+        trip_id=(b["trip_id"] if b else ""),
+        direction_id=(b["direction_id"] if b else None),
+        stop_sequence=(b["stop_sequence"] if b else None))
+
 
 class CityPoller:
-    def __init__(self, code, name, key):
-        self.code, self.name, self.key = code, name, key
+    def __init__(self, code, name, key, index):
+        self.code, self.name, self.key, self.index = code, name, key, index
         self.lock = threading.Lock()
         self.vehicles, self.feed_pb = [], b""
         self.routes = 0
         self.polls = 0
         self.last_poll = 0
+        self.bound = 0
+        # Per-vehicle last (direction, stop_sequence) — continuity breaks the
+        # both-directions tie that a single snapshot can't. Continuous polling
+        # makes this reliable here in a way the 10-min cron build can't match.
+        self.track = {}
 
     def poll(self):
         vehicles, n_routes = tago.sweep_city(self.code, self.key)
         now = time.time()
-        ents = []
+        ents, bound = [], 0
         for v in vehicles:
-            eid = v["plate"] or f"{v['route_id']}_{v['stop_id']}"
-            ents.append(tago.build_vehicle_pb(
-                entity_id=f"{self.code}_{eid}", lat=v["lat"], lng=v["lon"],
-                route_id=v["route_id"], plate=v["plate"],
-                timestamp=int(now), stop_id=v["stop_id"]))
+            prev = self.track.get(v["plate"]) if v["plate"] else None
+            b = match.bind(v["route_id"], v["stop_id"], self.index, prev=prev)
+            v["bind"] = b
+            if b:
+                bound += 1
+                if v["plate"]:
+                    self.track[v["plate"]] = (b["direction_id"], b["stop_sequence"])
+            ents.append(_entity(self.code, v, now))
         with self.lock:
             self.vehicles = vehicles
             self.routes = n_routes
+            self.bound = bound
             self.feed_pb = tago.build_feed(ents, now)
             self.polls += 1
             self.last_poll = now
-        log.info("[%s/%d] %d vehicles / %d routes", self.name, self.code,
-                 len(vehicles), n_routes)
+        log.info("[%s/%d] %d vehicles / %d routes / %d trip-bound", self.name,
+                 self.code, len(vehicles), n_routes, bound)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -89,17 +114,13 @@ class Handler(BaseHTTPRequestHandler):
         for p in self.pollers.values():
             with p.lock:
                 for v in p.vehicles:
-                    eid = v["plate"] or f"{v['route_id']}_{v['stop_id']}"
-                    ents.append(tago.build_vehicle_pb(
-                        entity_id=f"{p.code}_{eid}", lat=v["lat"], lng=v["lon"],
-                        route_id=v["route_id"], plate=v["plate"],
-                        timestamp=int(now), stop_id=v["stop_id"]))
+                    ents.append(_entity(p.code, v, now))
         return tago.build_feed(ents, now)
 
     def _status(self):
         return {str(p.code): {"name": p.name, "vehicles": len(p.vehicles),
-                              "routes": p.routes, "polls": p.polls,
-                              "last_poll": int(p.last_poll)}
+                              "routes": p.routes, "trip_bound": p.bound,
+                              "polls": p.polls, "last_poll": int(p.last_poll)}
                 for p in self.pollers.values()}
 
     def _index(self):
@@ -165,7 +186,11 @@ def main():
             except (KeyError, ValueError, TypeError):
                 pass
 
-    pollers = {c: CityPoller(c, names.get(c, f"City_{c}"), key) for c in codes}
+    index = match.load_index(os.path.join(FEED_DIR, "route_index.json"))
+    if not index:
+        log.warning("No feed/route_index.json — run build_static.py first for "
+                    "trip binding; serving route-only until then.")
+    pollers = {c: CityPoller(c, names.get(c, f"City_{c}"), key, index) for c in codes}
     Handler.pollers = pollers
     threading.Thread(target=poll_loop, args=(pollers, args.interval),
                      daemon=True).start()

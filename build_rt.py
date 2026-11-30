@@ -25,6 +25,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
 import tago  # noqa: E402
+import match  # noqa: E402
 
 FEED_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "feed")
 
@@ -75,25 +76,39 @@ def main():
             except (KeyError, ValueError, TypeError):
                 pass
 
+    # Route index from the static build lets us attach trip_id/direction/stop_seq
+    # with no extra API calls. Absent (static not built yet) -> route-only feed.
+    index = match.load_index(os.path.join(FEED_DIR, "route_index.json"))
+
     os.makedirs(os.path.join(FEED_DIR, "city"), exist_ok=True)
     now = time.time()
     combined, status = [], {}
+    bound_total = 0
 
     for code in cities:
         name = names.get(code, f"City_{code}")
         vehicles, n_routes = tago.sweep_city(code, key)
-        ents = []
+        ents, bound = [], 0
         for v in vehicles:
             eid = v["plate"] or f"{v['route_id']}_{v['stop_id']}"
+            b = match.bind(v["route_id"], v["stop_id"], index)
+            if b:
+                bound += 1
             ents.append(tago.build_vehicle_pb(
                 entity_id=f"{code}_{eid}", lat=v["lat"], lng=v["lon"],
                 route_id=v["route_id"], plate=v["plate"],
-                timestamp=int(now), stop_id=v["stop_id"]))
+                timestamp=int(now), stop_id=v["stop_id"],
+                trip_id=(b["trip_id"] if b else ""),
+                direction_id=(b["direction_id"] if b else None),
+                stop_sequence=(b["stop_sequence"] if b else None)))
         combined.extend(ents)
+        bound_total += bound
         with open(os.path.join(FEED_DIR, "city", f"{code}.pb"), "wb") as f:
             f.write(tago.build_feed(ents, now) if ents else tago.build_feed([], now))
-        status[str(code)] = {"name": name, "vehicles": len(vehicles), "routes": n_routes}
-        print(f"[{code:>4}] {name:12s} {len(vehicles):>5d} vehicles / {n_routes:>4d} routes")
+        status[str(code)] = {"name": name, "vehicles": len(vehicles),
+                             "routes": n_routes, "trip_bound": bound}
+        print(f"[{code:>4}] {name:12s} {len(vehicles):>5d} vehicles / "
+              f"{n_routes:>4d} routes / {bound:>5d} trip-bound")
 
     with open(os.path.join(FEED_DIR, "vehiclePositions.pb"), "wb") as f:
         f.write(tago.build_feed(combined, now))
@@ -102,12 +117,13 @@ def main():
             "generated_at": int(now),
             "generated_at_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
             "total_vehicles": len(combined),
+            "trip_bound": bound_total,
             "cities": status,
             "attribution": "국토교통부 (MOLIT) / TAGO via data.go.kr",
         }, f, ensure_ascii=False, indent=2)
 
-    print(f"\nTotal: {len(combined)} vehicles across {len(cities)} cities "
-          f"-> feed/vehiclePositions.pb")
+    print(f"\nTotal: {len(combined)} vehicles ({bound_total} trip-bound) across "
+          f"{len(cities)} cities -> feed/vehiclePositions.pb")
     return 0
 
 

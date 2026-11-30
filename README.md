@@ -91,3 +91,10 @@ static builder emits **real routes, stops and shapes** with **frequency-based tr
 nominal stop times** (it does not invent a schedule; `feed_info.txt` and `ATTRIBUTION.txt`
 say so). `routes.route_id` == TAGO routeid and `stops.stop_id` == nodeid, so static and RT
 pair exactly.
+
+**On RT trip binding:** TAGO reports a vehicle's route and current stop but no trip id. The
+static build writes `feed/route_index.json` (ordered stops per direction + trip id), and the
+RT builder uses it to attach `trip_id`, `direction_id` and `current_stop_sequence` to each
+vehicle — **no extra API calls**. When a stop is shared by both directions and the direction
+can't be resolved, the vehicle is left route-only rather than bound to a guessed trip. The
+always-on `server.py` additionally uses per-vehicle continuity to resolve those ties.
