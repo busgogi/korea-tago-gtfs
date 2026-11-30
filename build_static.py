@@ -18,6 +18,7 @@ NO KEY -> clean no-op (exit 0). Data © 국토교통부 / TAGO via data.go.kr (N
 
 import csv
 import io
+import math
 import os
 import sys
 import time
@@ -28,10 +29,25 @@ import tago  # noqa: E402
 
 FEED_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "feed")
 TZ = "Asia/Seoul"
-DWELL = 120          # nominal seconds between stops
+# Nominal stop times are DISTANCE-PROPORTIONAL: TAGO has no timetable, but it does
+# give stop coordinates, so inter-stop time = haversine(dist) / NOMINAL_SPEED. This
+# caps implied speed at NOMINAL_SPEED by construction, so no segment trips the
+# validator's fast_travel threshold (a fixed per-stop dwell produces 200+ km/h on
+# long express hops). Still not a real schedule — frequencies.txt drives service.
+NOMINAL_KMH = 22      # ~Korean city-bus average incl. stops
+MIN_HOP = 30          # floor, seconds, so coincident stops still advance time
 START_SEC = 5 * 3600  # first stop at 05:00:00
-HEADWAY = 600        # frequencies: one trip every 10 min
+HEADWAY = 600         # frequencies: one trip every 10 min
 SERVICE_START, SERVICE_END = "05:00:00", "23:00:00"
+
+
+def _haversine_km(lat1, lon1, lat2, lon2):
+    r = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(a))
 
 
 def _hms(sec):
@@ -110,23 +126,24 @@ def main():
                 shp = f"shp_{rid}_{d}"
                 trips.append([rid, "DAILY", tid, dir_id, shp])
                 t = START_SEC
+                prev = None  # (lat, lon) of previous stop
                 for i, row in enumerate(rows, 1):
                     nid = row.get("nodeid", "")
-                    if nid and nid not in stops_seen:
-                        # stop referenced by a route but missing from city list — add it
-                        try:
-                            la, lo = float(row.get("gpslati", 0)), float(row.get("gpslong", 0))
-                            stops_seen[nid] = [nid, row.get("nodenm", ""),
-                                               f"{la:.6f}", f"{lo:.6f}"]
-                        except (ValueError, TypeError):
-                            pass
-                    stop_times.append([tid, _hms(t), _hms(t), nid, i])
                     try:
-                        shapes.append([shp, f"{float(row.get('gpslati',0)):.6f}",
-                                       f"{float(row.get('gpslong',0)):.6f}", i])
+                        la, lo = float(row.get("gpslati", 0)), float(row.get("gpslong", 0))
                     except (ValueError, TypeError):
-                        pass
-                    t += DWELL
+                        la = lo = None
+                    if nid and nid not in stops_seen and la is not None:
+                        # stop referenced by a route but missing from city list — add it
+                        stops_seen[nid] = [nid, row.get("nodenm", ""),
+                                           f"{la:.6f}", f"{lo:.6f}"]
+                    if prev is not None and la is not None:
+                        dist = _haversine_km(prev[0], prev[1], la, lo)
+                        t += max(MIN_HOP, int(dist / NOMINAL_KMH * 3600))
+                    stop_times.append([tid, _hms(t), _hms(t), nid, i])
+                    if la is not None:
+                        shapes.append([shp, f"{la:.6f}", f"{lo:.6f}", i])
+                        prev = (la, lo)
                 freqs.append([tid, SERVICE_START, SERVICE_END, HEADWAY])
         print(f"[{code:>4}] {cname:12s} routes+stops gathered")
 
@@ -149,8 +166,10 @@ def main():
                              ["service_id", "monday", "tuesday", "wednesday", "thursday",
                               "friday", "saturday", "sunday", "start_date", "end_date"]),
         "feed_info.txt": _csv(
-            [["busgogi TAGO GTFS", "https://www.data.go.kr", "ko", today]],
-            ["feed_publisher_name", "feed_publisher_url", "feed_lang", "feed_version"]),
+            [["busgogi TAGO GTFS", "https://www.data.go.kr", "ko", today,
+              "https://github.com/busgogi/korea-tago-gtfs"]],
+            ["feed_publisher_name", "feed_publisher_url", "feed_lang", "feed_version",
+             "feed_contact_url"]),
     }
 
     os.makedirs(FEED_DIR, exist_ok=True)
