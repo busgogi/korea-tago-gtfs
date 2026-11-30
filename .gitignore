@@ -1,0 +1,11 @@
+# build output (published to gh-pages, not main)
+feed/
+
+# python
+__pycache__/
+*.pyc
+
+# never commit a key
+*api_key*
+*.key
+.env

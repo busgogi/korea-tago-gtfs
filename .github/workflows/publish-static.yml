@@ -1,0 +1,46 @@
+name: publish-gtfs-static
+
+# Builds GTFS static (gtfs.zip) from TAGO and publishes it to gh-pages, daily.
+# BRING YOUR OWN KEY: needs the TAGO_KEY repo secret; no secret -> no-op.
+# Static changes slowly, so once a day is plenty (and gentle on a free-tier quota).
+
+on:
+  schedule:
+    - cron: "17 18 * * *"   # 18:17 UTC ~= 03:17 KST daily
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish          # share with the RT job so gh-pages pushes don't race
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build GTFS static
+        env:
+          TAGO_KEY: ${{ secrets.TAGO_KEY }}
+        run: python3 build_static.py
+
+      - name: Publish gtfs.zip to gh-pages (additive)
+        if: ${{ hashFiles('feed/gtfs.zip') != '' }}
+        run: |
+          set -e
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          cp feed/gtfs.zip /tmp/gtfs.zip
+          git fetch origin gh-pages || true
+          git checkout gh-pages 2>/dev/null || git checkout --orphan gh-pages
+          cp /tmp/gtfs.zip gtfs.zip
+          touch .nojekyll
+          git add -A gtfs.zip .nojekyll
+          git commit -m "static update $(date -u +%Y-%m-%dT%H:%M:%SZ)" || { echo "no change"; exit 0; }
+          git push origin gh-pages

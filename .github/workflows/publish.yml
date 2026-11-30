@@ -1,0 +1,56 @@
+name: publish-gtfs-rt
+
+# Builds the GTFS-RT feed from TAGO and publishes it to the `gh-pages` branch.
+#
+# BRING YOUR OWN KEY: this does nothing until you add a repo secret named
+# TAGO_KEY (Settings > Secrets and variables > Actions) holding a data.go.kr
+# service key you registered yourself. With no secret, build_rt.py exits 0 and
+# the publish step is skipped — the repo publishes nothing on anyone else's key.
+#
+# NOTE: GitHub Actions cron runs at most every ~5 min and drifts under load.
+# Good enough for a near-live snapshot; for true <=30s RT run server.py on a
+# small always-on host instead (see README).
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"   # ~every 10 min (snapshot). Tighten toward */5 if you like.
+  workflow_dispatch: {}       # manual run button
+
+permissions:
+  contents: write             # to push the feed to gh-pages
+
+concurrency:
+  group: publish
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build GTFS-RT feed
+        env:
+          TAGO_KEY: ${{ secrets.TAGO_KEY }}
+        run: python3 build_rt.py
+
+      - name: Publish feed to gh-pages (additive — keeps gtfs.zip)
+        if: ${{ hashFiles('feed/vehiclePositions.pb') != '' }}
+        run: |
+          set -e
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          mkdir -p /tmp/out && cp -r feed/* /tmp/out/
+          git fetch origin gh-pages || true
+          git checkout gh-pages 2>/dev/null || git checkout --orphan gh-pages
+          # overlay only the RT artifacts; do NOT wipe (preserves gtfs.zip from the static job)
+          cp -r /tmp/out/* .
+          echo "TAGO GTFS-RT — data (c) 국토교통부 / TAGO via data.go.kr" > README.md
+          touch .nojekyll
+          git add -A vehiclePositions.pb city status.json README.md .nojekyll
+          git commit -m "rt update $(date -u +%Y-%m-%dT%H:%M:%SZ)" || { echo "no change"; exit 0; }
+          git push origin gh-pages

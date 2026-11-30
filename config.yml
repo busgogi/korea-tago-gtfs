@@ -1,0 +1,17 @@
+# Which TAGO cities to build into the feed.
+# Codes are TAGO city codes. The 8 defaults below are the major metros.
+# Full list of 132 codes: run  `python3 -c "import sys;sys.path.insert(0,'src');
+#   import tago;print(tago.get_city_codes(tago.resolve_key()))"`  with a key set.
+#
+# Keep this list small on a free-tier data.go.kr key — each city sweeps every
+# route per cycle, so all 132 will blow a free quota. Start with the metros.
+
+cities:
+  - 21   # Busan
+  - 22   # Daegu
+  - 23   # Incheon
+  - 24   # Gwangju
+  - 25   # Daejeon
+  - 26   # Ulsan
+  - 12   # Sejong
+  - 39   # Jeju
