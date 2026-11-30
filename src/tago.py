@@ -27,6 +27,10 @@ API_BASE = "http://apis.data.go.kr/1613000"
 KEY_FILE = os.path.expanduser("~/.config/tago/api_key")
 
 # Major metro cities (default build set). Full list of 132 via get_city_codes().
+# South Korea bounding box (incl. Jeju, Ulleungdo/Dokdo). Positions outside this
+# are TAGO sentinels (e.g. 30.0,125.0 for buses without a GPS fix) — dropped.
+KR_BBOX = (32.5, 39.0, 124.0, 132.5)  # lat_min, lat_max, lon_min, lon_max
+
 METRO_CITIES = [21, 22, 23, 24, 25, 26, 12, 39]
 METRO_NAMES = {
     12: "Sejong", 21: "Busan", 22: "Daegu", 23: "Incheon",
@@ -225,6 +229,8 @@ def sweep_city(city_code, key, throttle=0.1):
                 continue
             if lat == 0.0 and lon == 0.0:
                 continue
+            if not (KR_BBOX[0] <= lat <= KR_BBOX[1] and KR_BBOX[2] <= lon <= KR_BBOX[3]):
+                continue  # sentinel / bad GPS outside Korea
             plate = bus.get("vehicleno", "")
             if plate and plate in seen:
                 continue
