@@ -17,10 +17,12 @@ the portal, but any feed published from this project includes it as a courtesy:
 > Source: 국토교통부 (MOLIT) / TAGO, via data.go.kr.
 
 **What the conversion adds.** The feed is an unofficial conversion, not a publication
-of MOLIT or of any bus operator. Routes, stops, stop order, first/last bus times and
-headways are TAGO's. Stop times inside a trip are nominal (computed from distance) and
-marked approximate, and the `start_time` given to a live bus is an estimate; neither is
-a published timetable.
+of MOLIT or of any bus operator. Routes, stops and stop order are TAGO's. Trip departure
+times are taken from the publishing city's own open-data timetable (see the project's
+`timetables/`), where one exists. The time at each interior stop is measured from TAGO's
+realtime bus positions and marked approximate (`timepoint=0`); it is not a published
+figure. Where a city publishes no timetable, the feed carries its routes, stops and
+realtime positions but no trips — no schedule is invented.
 
 **Caveats for deployers:**
 

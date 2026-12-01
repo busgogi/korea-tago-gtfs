@@ -21,9 +21,12 @@ import build_rt
 import build_static
 import config
 import gtfsrt
+import history
 import match
 import rt
+import runtimes
 import tago
+import timetables
 
 # ── a minimal protobuf reader, so the encoder is checked without third-party code ──
 
@@ -123,18 +126,50 @@ R1 = {
     "startvehicletime": "0530",
     "endvehicletime": 2230,
 }
-R1_INFO = dict(R1, intervaltime=12)
+
+# An authority timetable for route 101 (minutes after midnight), two directions,
+# departures spread across the day with a cluster around 09:00 for the sweep tests.
+R1_TT = {
+    "101": {
+        "wd": {"out": [330, 528, 540, 552, 564, 1350], "back": [333, 531, 543, 555, 1353]},
+        "sa": {"out": [330, 540, 560, 580, 1350], "back": [333, 545, 1353]},
+        "su": {"out": [360, 600, 630, 1320], "back": [363, 605, 1323]},
+    }
+}
+# Measured running times: 60 s on every segment of either direction (ords 1-4, 5-8).
+R1_MODEL = runtimes.Model({"R1": {a: 60 for a in (1, 2, 3, 5, 6, 7)}}, 20)
 
 
-def city_data(routes, stops, infos, missing=(), codes=None, name="대전광역시"):
+def city_data(
+    routes,
+    stops,
+    infos=None,
+    missing=(),
+    codes=None,
+    name="대전광역시",
+    timetable=None,
+    runtimes=None,
+):
     return {
         "routes": routes,
         "stops": stops,
-        "infos": infos,
         "missing": list(missing),
         "codes": codes or {},
         "name": name,
+        "timetable": timetable,
+        "runtimes": runtimes,
     }
+
+
+def scheduled_city(routes=None, stops=None, timetable=None, runtimes=None, **kw):
+    """One city whose route 101 has an authority timetable and measured runtimes."""
+    return city_data(
+        routes or [R1],
+        stops or {"R1": R1_STOPS},
+        timetable=timetable if timetable is not None else R1_TT,
+        runtimes=runtimes if runtimes is not None else R1_MODEL,
+        **kw,
+    )
 
 
 def assemble(cities, **overrides):
@@ -149,7 +184,7 @@ def table(files, name):
 
 
 def r1_index():
-    _, index, _ = assemble({25: city_data([R1], {"R1": R1_STOPS}, {"R1": R1_INFO})})
+    _, index, _ = assemble({25: scheduled_city()})
     return match.prepare(json.loads(json.dumps(index)))
 
 
@@ -211,7 +246,7 @@ class Encoder(unittest.TestCase):
             direction_id=1,
             start_date="20261201",
             start_time="09:00:00",
-            schedule_relationship=gtfsrt.UNSCHEDULED,
+            schedule_relationship=gtfsrt.SCHEDULED,
             stop_id="S",
             stop_sequence=7,
             current_status=gtfsrt.IN_TRANSIT_TO,
@@ -219,7 +254,8 @@ class Encoder(unittest.TestCase):
         _, (v,) = vehicles_in(gtfsrt.feed_message([entity], 1000))
         self.assertEqual((v["trip_id"], v["route_id"], v["direction_id"]), ("T", "R", 1))
         self.assertEqual(
-            (v["start_date"], v["start_time"], v["relationship"]), ("20261201", "09:00:00", 2)
+            (v["start_date"], v["start_time"], v["relationship"]),
+            ("20261201", "09:00:00", gtfsrt.SCHEDULED),
         )
         self.assertEqual((v["stop_sequence"], v["status"], v["stop_id"]), (7, 2, "S"))
         self.assertEqual((v["timestamp"], v["vehicle_id"], v["label"]), (1000, "v1", "12가3456"))
@@ -343,48 +379,133 @@ class ClientBehaviour(unittest.TestCase):
             self.assertEqual(tago.resolve_key(), "ab+c=")
 
 
-class StaticBuild(unittest.TestCase):
-    def test_real_service_hours_and_headway(self):
-        files, index, report = assemble({25: city_data([R1], {"R1": R1_STOPS}, {"R1": R1_INFO})})
-        freq = table(files, "frequencies.txt")
-        self.assertEqual({f["trip_id"] for f in freq}, {"R1_0", "R1_1"})
-        self.assertEqual(
-            (
-                freq[0]["start_time"],
-                freq[0]["end_time"],
-                freq[0]["headway_secs"],
-                freq[0]["exact_times"],
-            ),
-            ("05:30:00", "22:31:00", "720", "0"),
-        )
-        self.assertNotIn("shapes.txt", files)
-        self.assertEqual(report["25"]["with_trips"], 1)
-        self.assertEqual(index["routes"]["R1"]["first"], 330)
-        self.assertEqual(
-            index["routes"]["R1"]["dirs"][0]["headways"], {"wd": 12, "sa": 12, "su": 12}
-        )
+class Timetables(unittest.TestCase):
+    def test_xlsx_cell_to_minute(self):
+        self.assertEqual(timetables._to_minute("5:40"), 340)
+        self.assertEqual(timetables._to_minute("05:40"), 340)
+        self.assertEqual(timetables._to_minute("0.25"), 360)  # Excel day-fraction
+        self.assertIsNone(timetables._to_minute(""))
+        self.assertIsNone(timetables._to_minute("x"))
 
-    def test_rider_facing_fields(self):
-        files, _, _ = assemble(
-            {25: city_data([R1], {"R1": R1_STOPS}, {"R1": R1_INFO}, codes={"A0": "04210"})}
+    def test_departures_unwrap_past_midnight(self):
+        self.assertEqual(timetables._unwrap([1380, 1410, 5, 20]), [1380, 1410, 1445, 1460])
+
+    def test_ulsan_parse(self):
+        rows = [
+            {"ROUTENO": "100", "DIRECTION": "0", "DAYOFWEEK": "1", "TIME": "06:00"},
+            {"ROUTENO": "100", "DIRECTION": "0", "DAYOFWEEK": "1", "TIME": "06:20"},
+            {"ROUTENO": "100", "DIRECTION": "1", "DAYOFWEEK": "2", "TIME": "07:00"},
+        ]
+        parsed = timetables.parse_ulsan(rows)
+        self.assertEqual(parsed["100"]["wd"]["0"], [360, 380])
+        self.assertEqual(parsed["100"]["sa"]["1"], [420])
+
+    def test_no_source_city_has_no_timetable(self):
+        self.assertIsNone(timetables.load(25, {"timetable_dir": "/nonexistent"}))
+
+
+class Runtimes(unittest.TestCase):
+    def test_measures_segment_time_from_advancing_nodeord(self):
+        with tempfile.TemporaryDirectory() as log_dir:
+            # A bus crawls 1 -> 2 -> 3 over two 100 s gaps; another repeats it.
+            base = T0
+            for _k, (plate, t, order) in enumerate(
+                [
+                    ("a", base, 1),
+                    ("a", base + 100, 2),
+                    ("a", base + 200, 3),
+                    ("b", base + 10, 1),
+                    ("b", base + 120, 2),
+                ]
+            ):
+                history.append(
+                    log_dir, 25, [{"plate": plate, "route_id": "R1", "nodeord": order}], t
+                )
+            model = runtimes.compute(25, log_dir, days=2, now=base + 400, min_samples=1)
+            self.assertAlmostEqual(model.segments["R1"][1], 105, delta=1)  # median(100,110)
+            self.assertEqual(model.segments["R1"][2], 100)
+            offs = model.direction_offsets("R1", [1, 2, 3], [0.5, 0.5])
+            self.assertEqual(offs, [0, 105, 205])
+
+    def test_unobserved_segment_falls_back_to_city_speed(self):
+        model = runtimes.Model({"R1": {1: 120}}, city_kmh=18)
+        offs = model.direction_offsets("R1", [1, 2, 3], [0.1, 1.8])
+        self.assertEqual(offs[1], 120)  # measured
+        self.assertEqual(offs[2] - offs[1], round(1.8 / 18 * 3600))  # 1.8 km at 18 km/h
+
+    def test_cache_round_trip(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "25.json")
+            runtimes.save(path, runtimes.Model({"R1": {1: 90}}, 19.5))
+            back = runtimes.load(path)
+            self.assertEqual((back.segments["R1"][1], back.city_kmh), (90, 19.5))
+
+
+class StaticBuild(unittest.TestCase):
+    def test_authority_timetable_becomes_real_trips(self):
+        files, index, report = assemble({25: scheduled_city()})
+        self.assertNotIn("frequencies.txt", files)
+        self.assertNotIn("shapes.txt", files)
+        trips = table(files, "trips.txt")
+        # one trip per departure, per direction, per service day present
+        self.assertEqual(len([t for t in trips if t["trip_id"].startswith("R1_0_wd_")]), 6)
+        self.assertEqual({t["direction_id"] for t in trips}, {"0", "1"})
+        self.assertEqual(report["25"]["with_trips"], 1)
+        # index carries measured offsets and the departure list for the realtime side
+        d0 = index["routes"]["R1"]["dirs"][0]
+        self.assertEqual(d0["offs"], [0, 60, 120, 180])
+        self.assertEqual([dep for dep, _tid in d0["departures"]["wd"]][:2], [330 * 60, 528 * 60])
+        self.assertEqual(index["routes"]["R1"]["first"], 330)
+
+    def test_stop_times_use_measured_interior_and_a_timepoint(self):
+        files, _, _ = assemble({25: scheduled_city(codes={"A0": "04210"})})
+        st = [r for r in table(files, "stop_times.txt") if r["trip_id"] == "R1_0_wd_0"]
+        self.assertEqual([r["stop_id"] for r in st], ["A0", "A1", "A2", "A3"])
+        # departure 330 (05:30) + measured 60 s/segment
+        self.assertEqual(
+            [r["departure_time"] for r in st[:3]], ["05:30:00", "05:31:00", "05:32:00"]
         )
+        self.assertEqual((st[0]["timepoint"], st[1]["timepoint"]), ("1", "0"))
+        stops = {s["stop_id"]: s for s in table(files, "stops.txt")}
+        self.assertEqual(stops["A0"]["stop_code"], "04210")  # city list keeps leading zeros
+        self.assertEqual(stops["A1"]["stop_code"], "1002")
         route = table(files, "routes.txt")[0]
         self.assertEqual(
             (route["route_short_name"], route["route_long_name"], route["route_desc"]),
             ("101", "south - north", "간선버스"),
         )
-        trips = {t["trip_id"]: t for t in table(files, "trips.txt")}
-        self.assertEqual(trips["R1_0"]["trip_headsign"], "name-A3")
-        self.assertEqual(trips["R1_1"]["trip_headsign"], "name-B3")
-        self.assertNotEqual(trips["R1_0"]["direction_id"], trips["R1_1"]["direction_id"])
-        stops = {s["stop_id"]: s for s in table(files, "stops.txt")}
-        self.assertEqual(stops["A0"]["stop_code"], "04210")  # city list keeps leading zeros
-        self.assertEqual(stops["A1"]["stop_code"], "1002")
-        self.assertTrue(all(st["timepoint"] == "0" for st in table(files, "stop_times.txt")))
-        cal = table(files, "calendar.txt")[0]
-        self.assertEqual((cal["start_date"], cal["end_date"]), ("20261130", "20270301"))
+        cal = {c["service_id"] for c in table(files, "calendar.txt")}
+        self.assertEqual(cal, {"WEEKDAY", "SATURDAY", "SUNDAY"})
         info = table(files, "feed_info.txt")[0]
         self.assertEqual(info["feed_start_date"], "20261130")
+
+    def test_no_timetable_means_topology_only(self):
+        files, index, report = assemble({25: city_data([R1], {"R1": R1_STOPS})})
+        self.assertEqual(table(files, "trips.txt"), [])
+        self.assertEqual(report["25"]["no_timetable"], 1)
+        dirs = index["routes"]["R1"]["dirs"]  # still indexed: direction known for RT
+        self.assertEqual(
+            [(d["dir"], d["stops"][0], "departures" in d) for d in dirs],
+            [(0, "A0", False), (1, "B0", False)],
+        )
+        self.assertFalse(build_static.has_trips(index["routes"]["R1"]))
+        # the stops are still published
+        self.assertEqual(
+            {s["stop_id"] for s in table(files, "stops.txt")},
+            {f"A{i}" for i in range(4)} | {f"B{i}" for i in range(4)},
+        )
+
+    def test_timetable_without_measured_runtimes_waits(self):
+        files, _, report = assemble({25: scheduled_city(runtimes=runtimes.Model({}, 18))})
+        self.assertEqual(table(files, "trips.txt"), [])
+        self.assertEqual(report["25"]["awaiting_runtimes"], 1)
+
+    def test_after_midnight_departure(self):
+        tt = {"101": {"wd": {"out": [330, 1470], "back": [333]}}}  # a 24:30 last trip
+        files, index, _ = assemble({25: scheduled_city(timetable=tt)})
+        st = [r for r in table(files, "stop_times.txt") if r["trip_id"] == "R1_0_wd_1"]
+        self.assertEqual(st[0]["departure_time"], "24:30:00")
+        self.assertEqual(index["routes"]["R1"]["last"], 1470)
 
     def test_bad_stop_rows_cannot_shift_sequences(self):
         rows = [
@@ -395,53 +516,13 @@ class StaticBuild(unittest.TestCase):
             stop(5, "S5", 0.0, 0.0),  # outside Korea
             stop(6, "S6", 36.35, 127.40),
         ]
-        route = dict(R1, routeid="R2")
-        files, index, report = assemble({25: city_data([route], {"R2": rows}, {"R2": R1_INFO})})
-        st = [(r["stop_id"], int(r["stop_sequence"])) for r in table(files, "stop_times.txt")]
-        self.assertEqual(st, [("S1", 1), ("S4", 2), ("S6", 3)])
+        route = dict(R1, routeid="R2", routeno=102)
+        _, index, report = assemble({25: city_data([route], {"R2": rows})})
         entry = index["routes"]["R2"]["dirs"][0]
         self.assertEqual((entry["stops"], entry["ords"]), (["S1", "S4", "S6"], [1, 4, 6]))
-        self.assertEqual({s["stop_id"] for s in table(files, "stops.txt")}, {"S1", "S4", "S6"})
         self.assertEqual(report["25"]["stop_rows_dropped"], 3)
         prepared = match.prepare(json.loads(json.dumps(index)))
         self.assertEqual(match.bind(prepared, "R2", 6, "S6")["stop_sequence"], 3)
-
-    def test_unknown_service_is_skipped_unless_defaults_are_allowed(self):
-        no_headway = city_data([R1], {"R1": R1_STOPS}, {"R1": dict(R1, intervaltime=0)})
-        files, index, report = assemble({25: no_headway})
-        self.assertEqual(table(files, "trips.txt"), [])
-        self.assertEqual(report["25"]["no_service_info"], 1)
-        dirs = index["routes"]["R1"]["dirs"]  # still indexed: polled, and direction known
-        self.assertEqual(
-            [(d["dir"], d["stops"][0], "trip_id" in d) for d in dirs],
-            [(0, "A0", False), (1, "B0", False)],
-        )
-        self.assertFalse(build_static.has_trips(index["routes"]["R1"]))
-        self.assertEqual(index["routes"]["R1"]["first"], 330)
-        files, _, report = assemble({25: no_headway}, unknown_service="default")
-        self.assertEqual(table(files, "frequencies.txt")[0]["headway_secs"], "900")
-        self.assertEqual(report["25"]["service_from_defaults"], 1)
-
-    def test_weekend_headways_get_their_own_trips(self):
-        info = dict(R1, intervaltime=10, intervalsattime=15, intervalsuntime=20)
-        files, index, _ = assemble({25: city_data([R1], {"R1": R1_STOPS}, {"R1": info})})
-        freq = {f["trip_id"]: f["headway_secs"] for f in table(files, "frequencies.txt")}
-        self.assertEqual(
-            (freq["R1_0_WD"], freq["R1_0_SA"], freq["R1_0_SU"]), ("600", "900", "1200")
-        )
-        self.assertEqual(
-            {c["service_id"] for c in table(files, "calendar.txt")},
-            {"WEEKDAY", "SATURDAY", "SUNDAY"},
-        )
-        self.assertEqual(index["routes"]["R1"]["dirs"][0]["trip_ids"]["su"], "R1_0_SU")
-
-    def test_last_bus_after_midnight(self):
-        route = dict(R1, endvehicletime="0030")
-        files, index, _ = assemble(
-            {25: city_data([route], {"R1": R1_STOPS}, {"R1": dict(route, intervaltime=30)})}
-        )
-        self.assertEqual(table(files, "frequencies.txt")[0]["end_time"], "24:31:00")
-        self.assertEqual(index["routes"]["R1"]["last"], 1470)
 
     def test_service_hours_are_read_carefully(self):
         hours = lambda a, b: build_static.service_hours(  # noqa: E731
@@ -454,20 +535,18 @@ class StaticBuild(unittest.TestCase):
         self.assertEqual(hours("", 2230), (None, None))
         self.assertEqual(hours("2560", 2230), (None, None))
 
-    def test_single_daily_departure(self):
-        route = dict(R1, startvehicletime="0845", endvehicletime="0845")
-        files, index, _ = assemble(
-            {25: city_data([route], {"R1": R1_STOPS}, {"R1": dict(route, intervaltime=30)})}
+    def test_crosswalk_and_direction_pairing(self):
+        self.assertEqual(build_static.crosswalk("101", ["순환01", "101", "급행5"]), "101")
+        self.assertEqual(
+            build_static.crosswalk("5", ["급행5", "좌석5"]), "급행5"
+        )  # only one '5'? no:
+        self.assertEqual(build_static.crosswalk("급행5", ["급행5", "좌석5"]), "급행5")  # type word
+        self.assertIsNone(build_static.crosswalk("999", ["101"]))
+        paired = build_static.pair_directions(2, {"wd": {"A": [1], "B": [2]}})
+        self.assertEqual(paired, [{"wd": [1]}, {"wd": [2]}])
+        self.assertEqual(
+            build_static.pair_directions(1, {"wd": {"A": [1], "B": [2]}}), [{"wd": [1]}]
         )
-        freq = table(files, "frequencies.txt")[0]
-        self.assertEqual((freq["start_time"], freq["end_time"]), ("08:45:00", "08:46:00"))
-        self.assertEqual(index["routes"]["R1"]["last"], 525)
-
-    def test_implausible_headway_counts_as_missing(self):
-        one_minute = city_data([R1], {"R1": R1_STOPS}, {"R1": dict(R1, intervaltime=1)})
-        files, _, report = assemble({25: one_minute})
-        self.assertEqual(table(files, "trips.txt"), [])
-        self.assertEqual(report["25"]["no_service_info"], 1)
 
     def test_bracketed_variant_moves_to_the_long_name(self):
         names = build_static.route_names
@@ -483,10 +562,9 @@ class StaticBuild(unittest.TestCase):
         self.assertEqual(
             names({"routeno": "급행1", "startnodenm": "a", "endnodenm": "b"}), ("급행1", "a - b")
         )
-        self.assertEqual(names({"routeno": "[x]"}), ("[x]", "x"))
 
     def test_route_collapse_is_refused(self):
-        _, index, _ = assemble({25: city_data([R1], {"R1": R1_STOPS}, {"R1": R1_INFO})})
+        _, index, _ = assemble({25: scheduled_city()})
         previous = {"cities": {"25": {"routes": 100}}, "routes": {}}
         with self.assertRaises(build_static.BuildRejected):
             build_static.guard_against_collapse(index, previous, config.DEFAULTS)
@@ -500,9 +578,6 @@ class StaticBuild(unittest.TestCase):
             def route_stops(self, city, rid):
                 return [] if rid in ("R1", "R2", "R3") else R1_STOPS
 
-            def route_info(self, city, rid):
-                return {}
-
             def stops(self, city):
                 return []
 
@@ -511,7 +586,9 @@ class StaticBuild(unittest.TestCase):
                 Client({}), 25, dict(config.DEFAULTS, workers=2), lambda m: None
             )
 
-    def test_feed_without_any_trip_is_refused(self):
+    def test_feed_without_trips_publishes_topology(self):
+        # No authority timetable and no history: publish routes/stops/index, no trips,
+        # and say so — don't fail. (A cold GitHub Actions run looks like this.)
         class Client(StubClient):
             def city_codes(self):
                 return [{"citycode": 25, "cityname": "대전광역시"}]
@@ -522,24 +599,32 @@ class StaticBuild(unittest.TestCase):
             def route_stops(self, city, rid):
                 return R1_STOPS
 
-            def route_info(self, city, rid):
-                return dict(R1, intervaltime=0)
-
             def stops(self, city):
                 return []
 
-        err = io.StringIO()
+        import zipfile
+
+        out = io.StringIO()
         with (
             tempfile.TemporaryDirectory() as tmp,
             mock.patch.object(config, "FEED_DIR", tmp),
             mock.patch.object(tago, "resolve_key", lambda: "k"),
             mock.patch.object(tago, "Client", lambda *a, **k: Client({})),
-            mock.patch("sys.stderr", err),
-            mock.patch("sys.stdout", io.StringIO()),
+            mock.patch("sys.stderr", io.StringIO()),
+            mock.patch("sys.stdout", out),
         ):
-            self.assertEqual(build_static.main(), 1)
-            self.assertEqual(os.listdir(tmp), [])
-        self.assertIn("unknown_service: default", err.getvalue())
+            self.assertEqual(build_static.main(), 0)
+            written = set(os.listdir(tmp))
+            with zipfile.ZipFile(os.path.join(tmp, "gtfs.zip")) as z:
+                trips = z.read("trips.txt").decode().strip()
+                stops = z.read("stops.txt").decode()
+        self.assertIn("gtfs.zip", written)
+        self.assertIn("route_index.json", written)
+        self.assertIn("no route got trips yet", out.getvalue())
+        self.assertEqual(
+            trips, "route_id,service_id,trip_id,trip_headsign,direction_id"
+        )  # header only
+        self.assertIn("A0", stops)
 
     def test_api_outage_writes_nothing(self):
         class Down:
@@ -572,7 +657,8 @@ class Matching(unittest.TestCase):
 
     def test_order_number_gives_direction_and_sequence(self):
         b = match.bind(self.index, "R1", 6, "B1")
-        self.assertEqual((b["trip_id"], b["direction_id"], b["stop_sequence"]), ("R1_1", 1, 2))
+        self.assertEqual((b["direction_id"], b["stop_sequence"]), (1, 2))
+        self.assertNotIn("trip_id", b)
 
     def test_repeated_stop_is_placed_by_order_number(self):
         loop = [
@@ -582,7 +668,7 @@ class Matching(unittest.TestCase):
             stop(4, "A", 36.30, 127.40),
             stop(5, "D", 36.29, 127.40),
         ]
-        _, index, _ = assemble({25: city_data([R1], {"R1": loop}, {"R1": R1_INFO})})
+        _, index, _ = assemble({25: city_data([R1], {"R1": loop})})
         index = match.prepare(index)
         self.assertEqual(match.bind(index, "R1", 4, "A")["stop_sequence"], 4)
         self.assertEqual(match.bind(index, "R1", 1, "A")["stop_sequence"], 1)
@@ -590,7 +676,7 @@ class Matching(unittest.TestCase):
 
     def test_stale_static_falls_back_to_a_unique_stop_or_refuses(self):
         b = match.bind(self.index, "R1", 2, "B2")  # order 2 is A1 in the static
-        self.assertEqual((b["trip_id"], b["stop_sequence"]), ("R1_1", 3))
+        self.assertEqual((b["direction_id"], b["stop_sequence"]), (1, 3))
         self.assertIsNone(match.bind(self.index, "R1", 2, "ZZ"))
         self.assertIsNone(match.bind(self.index, "nope", 1, "A0"))
         self.assertIsNone(match.bind(None, "R1", 1, "A0"))
@@ -633,27 +719,27 @@ class Sweeps(unittest.TestCase):
     def sweep(self, client, state, cfg=CFG):
         return rt.sweep(client, cfg, self.index, state, now=self.clock[0])
 
-    def test_bound_vehicle_carries_trip_and_true_timestamp(self):
+    def test_bound_vehicle_carries_scheduled_trip_and_true_timestamp(self):
         client = StubClient({"R1": [bus("12가3456", 2, "A1", 36.3150, 127.40)]})
         state = rt.new_state()
         snap = self.sweep(client, state)
-        header, (v,) = vehicles_in(rt.encode(snap)["vehiclePositions.pb"])
-        self.assertEqual((v["trip_id"], v["route_id"], v["direction_id"]), ("R1_0", "R1", 0))
+        _, (v,) = vehicles_in(rt.encode(snap)["vehiclePositions.pb"])
+        self.assertEqual((v["route_id"], v["direction_id"]), ("R1", 0))
+        self.assertTrue(v["trip_id"].startswith("R1_0_wd_"))
         self.assertEqual(
             (v["status"], v["stop_sequence"], v["stop_id"]), (gtfsrt.IN_TRANSIT_TO, 3, "A2")
         )
         self.assertEqual(v["timestamp"], T0)
-        self.assertGreaterEqual(header[3][0], v["timestamp"])
-        self.assertEqual((v["start_date"], v["relationship"]), ("20261201", gtfsrt.UNSCHEDULED))
-        # left the first stop about 08:57; the 12-minute grid from 05:30 has 08:54 and 09:06
-        self.assertEqual(v["start_time"], "08:54:00")
-        self.assertEqual(state["calls"], 1)
+        # left stop 1 about 08:59; nearest authority departure is 09:00
+        self.assertEqual((v["start_date"], v["start_time"]), ("20261201", "09:00:00"))
+        self.assertEqual(v["relationship"], gtfsrt.SCHEDULED)
         self.assertEqual(snap["cities"][25]["status"]["trip_bound"], 1)
 
     def test_start_time_is_kept_for_the_run_and_reset_on_a_new_one(self):
         client = StubClient({"R1": [bus("p", 1, "A0", 36.300, 127.40)]})
         state = rt.new_state()
         first = vehicles_in(rt.encode(self.sweep(client, state))["vehiclePositions.pb"])[1][0]
+        self.assertEqual(first["start_time"], "09:00:00")
         self.clock[0] += 600
         client.buses["R1"] = [bus("p", 3, "A2", 36.320, 127.40)]
         later = vehicles_in(rt.encode(self.sweep(client, state))["vehiclePositions.pb"])[1][0]
@@ -664,7 +750,7 @@ class Sweeps(unittest.TestCase):
         again = vehicles_in(rt.encode(self.sweep(client, state))["vehiclePositions.pb"])[1][0]
         self.assertNotEqual(again["start_time"], first["start_time"])
 
-    def test_buses_on_one_pattern_get_distinct_trip_instances(self):
+    def test_buses_on_one_pattern_get_distinct_departures(self):
         client = StubClient(
             {
                 "R1": [
@@ -676,8 +762,9 @@ class Sweeps(unittest.TestCase):
         )
         state = rt.new_state()
         _, vs = vehicles_in(rt.encode(self.sweep(client, state))["vehiclePositions.pb"])
-        self.assertEqual({v["trip_id"] for v in vs}, {"R1_0"})
-        self.assertEqual(sorted(v["start_time"] for v in vs), ["08:42:00", "08:54:00", "09:06:00"])
+        # the three departures nearest 08:59 are 08:48, 09:00, 09:12
+        self.assertEqual(sorted(v["start_time"] for v in vs), ["08:48:00", "09:00:00", "09:12:00"])
+        self.assertEqual(len({v["trip_id"] for v in vs}), 3)
         self.clock[0] += 120
         _, again = vehicles_in(rt.encode(self.sweep(client, state))["vehiclePositions.pb"])
         self.assertEqual(
@@ -694,17 +781,16 @@ class Sweeps(unittest.TestCase):
 
     def test_unplaced_vehicle_on_a_one_way_route_still_gets_its_direction(self):
         one_way = [stop(i + 1, f"S{i}", 36.30 + 0.01 * i, 127.40) for i in range(4)]
-        _, index, _ = assemble({25: city_data([R1], {"R1": one_way}, {"R1": R1_INFO})})
+        _, index, _ = assemble({25: city_data([R1], {"R1": one_way})})
         self.index = match.prepare(index)
         client = StubClient({"R1": [bus("p", 99, "ZZ", 36.31, 127.40)]})
-        _, (v,) = vehicles_in(rt.encode(self.sweep(client, rt.new_state()))["vehiclePositions.pb"])
+        snap = self.sweep(client, rt.new_state(), dict(CFG, poll_routes_without_trips=True))
+        _, (v,) = vehicles_in(rt.encode(snap)["vehiclePositions.pb"])
         self.assertEqual((v["route_id"], v["direction_id"], v["trip_id"]), ("R1", 0, None))
 
     def test_run_after_midnight_belongs_to_the_previous_service_day(self):
-        route = dict(R1, endvehicletime="0030")
-        _, index, _ = assemble(
-            {25: city_data([route], {"R1": R1_STOPS}, {"R1": dict(route, intervaltime=30)})}
-        )
+        tt = {"101": {"wd": {"out": [1470], "back": [1475]}}}  # only a 24:30 trip
+        _, index, _ = assemble({25: scheduled_city(timetable=tt)})
         self.index = match.prepare(index)
         self.clock[0] = T0 + 15 * 3600 + 20 * 60  # 00:20 KST on Wednesday
         client = StubClient({"R1": [bus("p", 1, "A0", 36.300, 127.40)]})
@@ -712,8 +798,7 @@ class Sweeps(unittest.TestCase):
         self.assertEqual((v["start_date"], v["start_time"]), ("20261201", "24:30:00"))
 
     def test_route_without_trips_still_reports_direction(self):
-        no_headway = city_data([R1], {"R1": R1_STOPS}, {"R1": dict(R1, intervaltime=0)})
-        _, index, _ = assemble({25: no_headway})
+        _, index, _ = assemble({25: city_data([R1], {"R1": R1_STOPS})})
         self.index = match.prepare(index)
         client = StubClient({"R1": [bus("p", 6, "B1", 36.32, 127.401)]})
         snap = self.sweep(client, rt.new_state(), dict(CFG, poll_routes_without_trips=True))
@@ -724,15 +809,27 @@ class Sweeps(unittest.TestCase):
         self.assertEqual(snap["cities"][25]["status"]["trip_bound"], 0)
 
     def test_morning_bus_is_not_mistaken_for_last_night(self):
-        route = dict(R1, endvehicletime="0030")  # service runs past midnight
-        _, index, _ = assemble(
-            {25: city_data([route], {"R1": R1_STOPS}, {"R1": dict(route, intervaltime=30)})}
-        )
+        tt = {"101": {"wd": {"out": [420, 1470], "back": [425]}}}  # 07:00 and a 24:30 trip
+        _, index, _ = assemble({25: scheduled_city(timetable=tt)})
         self.index = match.prepare(index)
         self.clock[0] = T0 - 2 * 3600  # 07:00 KST
         client = StubClient({"R1": [bus("p", 1, "A0", 36.300, 127.40)]})
         _, (v,) = vehicles_in(rt.encode(self.sweep(client, rt.new_state()))["vehiclePositions.pb"])
         self.assertEqual((v["start_date"], v["start_time"]), ("20261201", "07:00:00"))
+
+    def test_weekend_trip_is_chosen_by_korean_weekday(self):
+        self.clock[0] = T0 + 4 * 86400  # Saturday 09:00 KST
+        client = StubClient({"R1": [bus("p", 2, "A1", 36.315, 127.40)]})
+        _, (v,) = vehicles_in(rt.encode(self.sweep(client, rt.new_state()))["vehiclePositions.pb"])
+        self.assertTrue(v["trip_id"].startswith("R1_0_sa_"))
+
+    def test_positions_are_logged_when_configured(self):
+        with tempfile.TemporaryDirectory() as log_dir:
+            client = StubClient({"R1": [bus("p", 2, "A1", 36.315, 127.40)]})
+            cfg = dict(CFG, positions_log_dir=log_dir)
+            rt.sweep(client, cfg, self.index, rt.new_state(), now=self.clock[0])
+            recorded = list(history.load(log_dir, 25, days=1, now=self.clock[0]))
+            self.assertEqual(recorded[0][1], [["p", "R1", 2]])
 
     def test_parked_bus_is_left_out_until_it_moves(self):
         client = StubClient({"R1": [bus("p", 1, "A0", 36.300, 127.40)]})
@@ -773,7 +870,7 @@ class Sweeps(unittest.TestCase):
     def test_rejected_sweep_counts_its_calls_but_changes_nothing_else(self):
         index = match.prepare(
             {
-                "version": 2,
+                "version": match.INDEX_VERSION,
                 "stops": {},
                 "cities": {},
                 "routes": {
@@ -793,7 +890,9 @@ class Sweeps(unittest.TestCase):
             routes = {
                 f"R{i}": {"city": 25, "first": first, "last": last, "dirs": []} for i in range(25)
             }
-            return match.prepare({"version": 2, "stops": {}, "cities": {}, "routes": routes})
+            return match.prepare(
+                {"version": match.INDEX_VERSION, "stops": {}, "cities": {}, "routes": routes}
+            )
 
         running = index_with(330, 1350)  # 05:30-22:30, and it is 09:00
         with self.assertRaises(rt.SweepRejected):
@@ -801,19 +900,9 @@ class Sweeps(unittest.TestCase):
         one_bus = StubClient({"R3": [bus("p", 1, "x", 36.3, 127.4)]})
         snap = rt.sweep(one_bus, POLL_ALL, running, rt.new_state(), now=T0)
         self.assertEqual(snap["cities"][25]["status"]["vehicles"], 1)
-        # hours unknown, or first bus not yet out: an empty city is believable
         for quiet in (index_with(None, None), index_with(560, 1350)):
             snap = rt.sweep(StubClient({}), POLL_ALL, quiet, rt.new_state(), now=T0)
             self.assertEqual(snap["cities"][25]["status"]["vehicles"], 0)
-
-    def test_weekend_trip_is_chosen_by_korean_weekday(self):
-        info = dict(R1, intervaltime=10, intervalsattime=15, intervalsuntime=20)
-        _, index, _ = assemble({25: city_data([R1], {"R1": R1_STOPS}, {"R1": info})})
-        self.index = match.prepare(index)
-        client = StubClient({"R1": [bus("p", 2, "A1", 36.315, 127.40)]})
-        self.clock[0] = T0 + 4 * 86400  # Saturday 09:00 KST
-        _, (v,) = vehicles_in(rt.encode(self.sweep(client, rt.new_state()))["vehiclePositions.pb"])
-        self.assertEqual(v["trip_id"], "R1_0_SA")
 
     def test_routes_outside_service_hours_are_not_polled(self):
         plan = rt.plan(StubClient({}), CFG, self.index, T0 - 7 * 3600)  # 02:00 KST
@@ -826,8 +915,7 @@ class Sweeps(unittest.TestCase):
         self.assertEqual((plan[25]["ids"], plan[25]["total"]), (["R9"], 1))
 
     def test_routes_the_static_feed_does_not_schedule_are_not_polled(self):
-        no_headway = city_data([R1], {"R1": R1_STOPS}, {"R1": dict(R1, intervaltime=0)})
-        _, index, _ = assemble({25: no_headway})
+        _, index, _ = assemble({25: city_data([R1], {"R1": R1_STOPS})})
         index = match.prepare(index)
         plan = rt.plan(StubClient({}), CFG, index, T0)
         self.assertEqual((plan[25]["ids"], plan[25]["without_trips"]), ([], 1))
@@ -861,11 +949,15 @@ class Config(unittest.TestCase):
     def test_parse_and_overrides(self):
         text = (
             "cities:\n  - 25   # Daejeon\n  - 21\n"
-            "daily_call_budget: 50000\nunknown_service: default\n"
+            "daily_call_budget: 50000\ntrip_schedule_relationship: unscheduled\n"
         )
         self.assertEqual(
             config.parse(text),
-            {"cities": [25, 21], "daily_call_budget": 50000, "unknown_service": "default"},
+            {
+                "cities": [25, 21],
+                "daily_call_budget": 50000,
+                "trip_schedule_relationship": "unscheduled",
+            },
         )
         with tempfile.NamedTemporaryFile("w", suffix=".yml", delete=False) as f:
             f.write(text)

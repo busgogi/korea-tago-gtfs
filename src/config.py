@@ -35,19 +35,17 @@ DEFAULTS = {
     # Static build: refuse to publish if the route count falls by more than this
     # share against the previous build.
     "max_route_drop_share": 0.2,
-    # Routes for which TAGO gives no first/last bus time or no headway:
-    #   "skip"    -> publish the route and its stops but no trips (nothing invented)
-    #   "default" -> fill the gap from the three settings below
-    "unknown_service": "skip",
-    "default_first_bus": "0530",
-    "default_last_bus": "2230",
-    "default_headway_minutes": 15,
-    # A headway shorter than this is treated as missing, not as a bus every minute.
-    "min_headway_minutes": 2,
-    # schedule_relationship sent for the frequency-based trips: "unscheduled" is
-    # what the GTFS-realtime reference asks for; "omit" leaves the field out for
-    # consumers that reject it.
-    "frequency_trip_relationship": "unscheduled",
+    # Where each realtime sweep logs bus positions, so running times can be measured
+    # from them. Empty -> feed/history. Where measured running times are cached
+    # (empty -> feed/runtimes), and how many days of history to measure over.
+    "positions_log_dir": "",
+    "runtimes_cache_dir": "",
+    "runtimes_days": 14,
+    # Where authority timetable source files live (empty -> the repo's timetables/).
+    "timetable_dir": "",
+    # schedule_relationship sent for the real scheduled trips: "scheduled" (default),
+    # "unscheduled", or "omit" to leave the field out for consumers that reject it.
+    "trip_schedule_relationship": "scheduled",
     # agency.txt / feed_info.txt identity. publisher_url defaults to the
     # repository the workflow runs in.
     "agency_url": "https://www.tago.go.kr",

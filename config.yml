@@ -11,30 +11,28 @@
 # data.go.kr and apply for a larger allowance, then raise daily_call_budget.
 #
 # Routes per city, measured 2026-12: Daejeon 123, Sejong 139, Daegu 232,
-# Busan 303, Incheon 363, Gwangju 367, Ulsan 527, Jeju 986 (3,040 for all eight).
-# List every code:  TAGO_KEY=... python3 -c "import sys; sys.path.insert(0,'src'); \
-#   import tago; [print(c) for c in tago.Client(tago.resolve_key()).city_codes()]"
+# Busan 303, Incheon 363, Gwangju 367, Ulsan 527, Jeju 986.
+#
+# Scheduled trips are written ONLY for cities that publish an authority timetable
+# (see src/timetables.py: Gwangju and Ulsan are built in; Jeju/Mokpo/Naju/... can
+# be added). Other cities get real routes, stops and realtime, but no trips —
+# nothing is invented. The interior stop times of the trips are measured from the
+# realtime history, so trips appear only after build_rt has run for a day or so.
 
 cities:
-  - 25     # Daejeon
-  # - 12   # Sejong
-  # - 22   # Daegu
-  # - 21   # Busan
-  # - 23   # Incheon
-  # - 24   # Gwangju
-  # - 26   # Ulsan
-  # - 39   # Jeju
+  - 24     # Gwangju — has an authority weekday/holiday timetable (data.go.kr 15055903/4)
+  # - 26   # Ulsan — authority timetable via its BIS API (needs 활용신청 on 15052669)
+  # - 25   # Daejeon  (no authority timetable: routes/stops/realtime only)
+  # - 12   # Sejong   (no authority timetable)
+  # - 22   # Daegu    (no authority timetable)
+  # - 21   # Busan    (no authority timetable)
+  # - 23   # Incheon  (no authority timetable)
+  # - 39   # Jeju     (authority timetable exists as a file; adapter not built in yet)
 
 # Calls per day you may spend on the bus-location dataset. Sweeps are spaced so
 # this lasts the whole (Korean) day; runs that would overspend it are skipped.
 daily_call_budget: 10000
 
-# Routes for which TAGO gives no first/last bus time or no headway:
-#   skip    -> publish the route and its stops, but no trips (nothing is invented)
-#   default -> fill the gap with default_first_bus / default_last_bus /
-#              default_headway_minutes (see src/config.py)
-unknown_service: skip
-
-# schedule_relationship on the frequency-based trips: "unscheduled" follows the
-# GTFS-realtime reference; "omit" leaves the field out for consumers that reject it.
-frequency_trip_relationship: unscheduled
+# schedule_relationship on the real scheduled trips: "scheduled" (default),
+# "unscheduled", or "omit" to leave the field out for consumers that reject it.
+trip_schedule_relationship: scheduled

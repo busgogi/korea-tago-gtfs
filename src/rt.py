@@ -18,6 +18,7 @@ import os
 import time
 
 import gtfsrt
+import history
 import match
 import tago
 
@@ -78,8 +79,8 @@ def _kst(now):
 
 
 def has_trips(route):
-    """Does the static feed schedule this route (at least one direction with a trip)?"""
-    return any("headways" in d for d in route.get("dirs", []))
+    """Does the static feed schedule this route (at least one direction with trips)?"""
+    return any("departures" in d for d in route.get("dirs", []))
 
 
 def plan(client, cfg, index, now):
@@ -219,48 +220,46 @@ def _day_type(day):
     return "sa" if day.weekday() == 5 else "su" if day.weekday() == 6 else "wd"
 
 
-def _trip_id(entry, day):
-    """The direction's trip on service day `day` (weekday / Saturday / Sunday)."""
-    by_day = entry.get("trip_ids")
-    return by_day[_day_type(day)] if by_day else entry.get("trip_id", "")
-
-
-def _clock(minutes):
-    return f"{minutes // 60:02d}:{minutes % 60:02d}:00"
+def _hms(seconds):
+    seconds = int(seconds)
+    return f"{seconds // 3600:02d}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}"
 
 
 def _run_start(route, entry, departed_at, taken):
-    """(trip_id, start_date, start_time) for a run that left the first stop at about
-    `departed_at` (epoch seconds).
+    """(trip_id, start_date, start_time, key) for the scheduled trip a run is on.
 
-    The start is placed on the route's headway grid — first bus, first bus + headway,
-    ... up to the last bus — on the nearest slot no other bus holds. A consumer that
-    expands frequencies.txt into departures then finds exactly one departure with
-    this start, and every bus is a distinct trip instance. Times after midnight that
-    belong to the previous service day are written as 24:xx on that day.
+    The run left its first stop at about `departed_at` (epoch seconds). Among the
+    authority departures for the service day — today's and yesterday's, so a bus just
+    after midnight can still match a 24:xx departure of the previous service day — the
+    nearest departure no other bus holds is chosen. `trip_id` is "" when the service
+    day has no departures listed (the caller then leaves the bus route+direction only).
     """
     local = _kst(departed_at)
-    day, minute = local.date(), local.hour * 60 + local.minute
-    first, last = route["first"], route["last"]
-    if minute < first and last >= 24 * 60 and minute + 24 * 60 <= last + (route.get("run") or 0):
-        day, minute = day - datetime.timedelta(days=1), minute + 24 * 60
-    trip_id = _trip_id(entry, day)
-    headway = entry["headways"][_day_type(day)]
-    slots = (last - first) // headway
-    nearest = min(max(round((minute - first) / headway), 0), slots)
-    date = day.strftime("%Y%m%d")
-    for step in range(slots + 1):
-        for slot in (nearest + step, nearest - step):
-            if 0 <= slot <= slots and (trip_id, date, _clock(first + slot * headway)) not in taken:
-                return trip_id, date, _clock(first + slot * headway)
-    return trip_id, date, _clock(minute)  # more buses than departures: keep the estimate
+    best = None
+    for back in (0, 1):
+        svc = local.date() - datetime.timedelta(days=back)
+        deps = entry.get("departures", {}).get(_day_type(svc), [])
+        if not deps:
+            continue
+        midnight = datetime.datetime.combine(svc, datetime.time(), KST).timestamp()
+        date = svc.strftime("%Y%m%d")
+        for base, trip_id in deps:
+            key = (trip_id, date, _hms(base))
+            if key in taken:
+                continue
+            gap = abs(midnight + base - departed_at)
+            if best is None or gap < best[0]:
+                best = (gap, trip_id, date, _hms(base), key)
+    if best is None:
+        return "", "", "", None
+    return best[1], best[2], best[3], best[4]
 
 
 def _entity(vehicle, index, memory, cfg, taken):
-    """Encode one vehicle; updates its `memory` record (run start, last sequence).
+    """Encode one vehicle; updates its `memory` record (the scheduled run it is on).
 
-    `taken` holds the (trip_id, start_date, start_time) of every run in progress,
-    so two buses on the same pattern never share a trip instance.
+    `taken` holds the (trip_id, start_date, start_time) of every run in progress, so
+    two buses never share a scheduled trip instance.
     """
     fields = dict(
         entity_id=vehicle["id"],
@@ -282,7 +281,7 @@ def _entity(vehicle, index, memory, cfg, taken):
         return gtfsrt.vehicle_entity(**fields), False
 
     entry, seq = binding["entry"], binding["stop_sequence"]
-    if "headways" not in entry:
+    if "departures" not in entry:
         # The route is in the static feed without trips: direction is all we can say.
         memory.pop("trip", None)
         fields["direction_id"] = binding["direction_id"]
@@ -290,26 +289,29 @@ def _entity(vehicle, index, memory, cfg, taken):
     run = dict(memory.get("trip") or {})  # a copy: a rejected sweep must not alter state
     if not run or run["dir"] != binding["direction_id"] or seq < run["seq"]:
         # A new run of this pattern: estimate when it left the first stop from the
-        # static feed's nominal running time, then keep that start fixed.
-        trip_id, date, clock = _run_start(
+        # measured running time, then match it to the nearest authority departure.
+        trip_id, date, clock, key = _run_start(
             route, entry, vehicle["observed_at"] - entry["offs"][seq - 1], taken
         )
+        if not trip_id:  # no departure for this service day — direction only
+            memory.pop("trip", None)
+            fields["direction_id"] = binding["direction_id"]
+            return gtfsrt.vehicle_entity(**fields), False
         run = {"id": trip_id, "dir": binding["direction_id"], "date": date, "time": clock}
-        taken.add((trip_id, date, clock))
+        taken.add(key)
     run["seq"] = seq
     memory["trip"] = run
-    trip_id = run["id"]
 
     status, stop_sequence, stop_id = match.stop_status(
         index, binding, vehicle["lat"], vehicle["lon"]
     )
     fields.update(
-        trip_id=trip_id,
+        trip_id=run["id"],
         direction_id=binding["direction_id"],
         start_date=run["date"],
         start_time=run["time"],
         schedule_relationship=_RELATIONSHIP.get(
-            str(cfg.get("frequency_trip_relationship", "unscheduled")).lower()
+            str(cfg.get("trip_schedule_relationship", "scheduled")).lower()
         ),
         stop_id=stop_id,
         stop_sequence=stop_sequence,
@@ -333,7 +335,7 @@ def sweep(client, cfg, index, state, now=None, routes=None):
     local = _kst(started)
     minute = local.hour * 60 + local.minute
     memory = state["vehicles"]
-    seen_now, cities = {}, {}
+    seen_now, cities, observed = {}, {}, {}
     taken = {
         (r["trip"]["id"], r["trip"]["date"], r["trip"]["time"])
         for r in memory.values()
@@ -368,6 +370,7 @@ def sweep(client, cfg, index, state, now=None, routes=None):
             state["calls"] = int(state.get("calls", 0)) + client.calls[tago.LOCATIONS] - before
             raise
         vehicles, dropped = _vehicles(city, results)
+        observed[city] = vehicles
         entities, bound, parked = [], 0, 0
         for v in vehicles:
             record = dict(memory.get(v["id"]) or {})
@@ -399,6 +402,11 @@ def sweep(client, cfg, index, state, now=None, routes=None):
         }
 
     finished = time.time() if now is None else now
+    # Record this sweep's positions so runtimes.py can measure inter-stop running times.
+    log_dir = cfg.get("positions_log_dir")
+    if log_dir:
+        for city, vehicles in observed.items():
+            history.append(log_dir, city, vehicles, finished)
     used = client.calls[tago.LOCATIONS] - before
     for vid, record in memory.items():
         if vid not in seen_now and finished - record.get("seen", 0) < FORGET_VEHICLE_AFTER:

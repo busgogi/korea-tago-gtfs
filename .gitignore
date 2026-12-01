@@ -1,5 +1,10 @@
-# build output (published to gh-pages, not main)
+# build output (published to gh-pages, not main); also holds the realtime position
+# history and the measured-runtimes cache.
 feed/
+
+# authority timetable source files — open data, fetched with scripts/fetch_timetables.py,
+# not code. The directory and its README are tracked; the downloaded files are not.
+timetables/*/
 
 # python
 __pycache__/

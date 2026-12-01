@@ -16,7 +16,7 @@ A wrong trip is worse than no trip.
 import json
 import math
 
-INDEX_VERSION = 2
+INDEX_VERSION = 3
 # Within this distance of the reached stop the bus is reported as standing at it.
 AT_STOP_METRES = 30.0
 
@@ -53,10 +53,10 @@ def _as_int(value):
 
 
 def bind(index, route_id, nodeord, nodeid):
-    """Return {trip_id, direction_id, stop_sequence, stop_id, entry} or None.
+    """Return {direction_id, stop_sequence, stop_id, entry} or None.
 
-    `trip_id` is empty when the direction has one trip per day type; the caller
-    then picks from entry["trip_ids"] by service day.
+    The caller resolves which scheduled trip a bus is on from entry["departures"];
+    bind only places the bus on a direction and stop.
     """
     route = (index or {}).get("routes", {}).get(route_id)
     if not route:
@@ -73,7 +73,6 @@ def bind(index, route_id, nodeord, nodeid):
     d, seq = where
     entry = route["dirs"][d]
     return {
-        "trip_id": entry.get("trip_id", ""),
         "direction_id": entry["dir"],
         "stop_sequence": seq,
         "stop_id": entry["stops"][seq - 1],

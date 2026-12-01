@@ -1,26 +1,28 @@
 #!/usr/bin/env python3
 """
-build_static.py — GTFS static builder (topology + service hours, RT-pairable).
+build_static.py — GTFS static builder (real routes, stops, and AUTHORITY timetables).
 
-Builds feed/gtfs.zip and feed/route_index.json from TAGO for the configured cities.
-Run daily; static data changes slowly.
+Builds feed/gtfs.zip and feed/route_index.json from TAGO plus, where a city
+publishes one, its authority bus timetable.
 
-What this can and cannot be
-  TAGO is a real-time system, not a timetable source. It gives each route's ordered
-  stops, its first and last bus time, and — for some cities — its headway. So the
-  feed carries REAL routes and stops, and one FREQUENCY-BASED trip per route and
-  direction (frequencies.txt, exact_times=0) whose service hours and headway are
-  TAGO's own. Stop times are nominal offsets (distance / NOMINAL_KMH), marked
-  approximate with timepoint=0. Where TAGO gives no service hours or no headway,
-  the route is published without trips unless `unknown_service: default` is set;
-  nothing is invented silently. There is no shapes.txt: TAGO has no route geometry
-  and straight stop-to-stop lines are worse than none.
+What this is
+  TAGO gives each route's ordered stops and its first/last bus — real topology, but
+  no per-trip schedule. Some cities publish the actual departure timetable as open
+  data (see src/timetables.py). This build:
+    * takes routes, stops and stop order from TAGO;
+    * where an authority timetable exists for a route, writes one REAL trip per
+      published departure, per direction, per service day;
+    * times the interior stops from MEASURED running times (src/runtimes.py, learned
+      from the realtime position history) — never a synthetic speed;
+    * writes NO trips for a route with no authority timetable, and none at all until
+      the realtime history has enough to measure running times. Nothing is invented.
+  There is no frequencies.txt and no shapes.txt.
 
 Fail closed
   A failed request raises instead of reading as "no data". The build exits non-zero
   and writes nothing if a city's route list cannot be fetched, if too many routes
   come back without a stop list, or if the route count collapses against the
-  previous build (feed/route_index.json, when present).
+  previous build.
 
 NO KEY -> clean no-op (exit 0). Data © 국토교통부 / TAGO via data.go.kr (NOTICE.md).
 """
@@ -30,26 +32,29 @@ import datetime
 import io
 import json
 import os
+import re
 import sys
 import time
 import zipfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
+import contextlib
+
 import config
 import match
 import rt
+import runtimes
 import tago
+import timetables
 
 TZ = "Asia/Seoul"
-NOMINAL_KMH = 22  # ~Korean city-bus average including stops
-MIN_HOP = 30  # seconds; floor so coincident stops still advance time
 VALID_DAYS = 90  # calendar / feed_info window, rolled forward by each build
-DAY_TYPES = (
-    ("wd", "WEEKDAY", (1, 1, 1, 1, 1, 0, 0), "intervaltime"),
-    ("sa", "SATURDAY", (0, 0, 0, 0, 0, 1, 0), "intervalsattime"),
-    ("su", "SUNDAY", (0, 0, 0, 0, 0, 0, 1), "intervalsuntime"),
-)
-EVERY_DAY = (1, 1, 1, 1, 1, 1, 1)
+LATEST_LAST_BUS = 4 * 60  # a last bus "before" the first is read as after midnight up to 04:00
+DAY_SERVICE = {
+    "wd": ("WEEKDAY", (1, 1, 1, 1, 1, 0, 0)),
+    "sa": ("SATURDAY", (0, 0, 0, 0, 0, 1, 0)),
+    "su": ("SUNDAY", (0, 0, 0, 0, 0, 0, 1)),
+}
 
 
 class BuildRejected(Exception):
@@ -64,22 +69,14 @@ def hms(seconds):
 
 def clock_minutes(value):
     """TAGO clock value ("0530", 2230, 530) -> minutes after midnight, or None."""
-    text = str(value).strip() if value is not None else ""
-    if not text.isdigit() or len(text) > 4:
+    text_ = str(value).strip() if value is not None else ""
+    if not text_.isdigit() or len(text_) > 4:
         return None
-    text = text.zfill(4)
-    hours, minutes = int(text[:2]), int(text[2:])
+    text_ = text_.zfill(4)
+    hours, minutes = int(text_[:2]), int(text_[2:])
     if hours > 24 or minutes > 59:
         return None
     return hours * 60 + minutes
-
-
-def positive_minutes(value):
-    try:
-        minutes = int(value)
-    except (TypeError, ValueError):
-        return None
-    return minutes if 0 < minutes <= 720 else None
 
 
 def text(value):
@@ -132,19 +129,6 @@ def split_directions(stop_rows):
     ]
 
 
-def nominal_offsets(rows):
-    """Seconds from the first stop, proportional to straight-line distance."""
-    offsets, t = [0], 0
-    for a, b in zip(rows, rows[1:]):
-        km = match.metres((a["lat"], a["lon"]), (b["lat"], b["lon"])) / 1000.0
-        t += max(MIN_HOP, int(km / NOMINAL_KMH * 3600))
-        offsets.append(t)
-    return offsets
-
-
-LATEST_LAST_BUS = 4 * 60  # a last bus "before" the first is read as after midnight up to 04:00
-
-
 def service_hours(row):
     """(first, last) departure in minutes after midnight, or (None, None).
 
@@ -178,39 +162,47 @@ def route_names(row):
     return number.strip() or text(row.get("routeno")), variant.strip() or termini
 
 
-def service_of(route_row, info_row, cfg):
-    """Service hours and headways TAGO gives for a route.
+def _digits(s):
+    return re.sub(r"\D", "", str(s))
 
-    Returns (first, last, {"wd"|"sa"|"su": headway_minutes}, evidence), or None
-    when the route must be published without trips. `evidence` is "tago" when
-    every value is TAGO's and "default" when a configured default filled a gap.
-    A Saturday or Sunday headway TAGO leaves blank borrows the weekday one.
+
+def crosswalk(short_name, keys):
+    """Match a TAGO route_short_name to an authority timetable's route key, or None."""
+    sn = str(short_name).strip()
+    if sn in keys:
+        return sn
+    d = _digits(sn)
+    if not d:
+        return None
+    cand = [k for k in keys if _digits(k) == d]
+    if len(cand) <= 1:
+        return cand[0] if cand else None
+    word = re.sub(r"[\d\s]", "", sn)  # a type prefix like 급행 / 좌석 / 순환
+    typed = [k for k in cand if word and word in k]
+    return (typed or cand)[0]
+
+
+def pair_directions(n_dirs, auth):
+    """Map each TAGO direction (0..n-1) to an authority direction's departures.
+
+    `auth` is {day_type: {label: [dep_minutes]}}. Authority labels are paired to
+    TAGO directions in order. Returns a list (one per TAGO direction) of
+    {day_type: [dep_minutes]}; a direction with no authority partner gets {}.
     """
-    source = dict(route_row)
-    source.update(info_row or {})
-    first, last = service_hours(source)
-    floor = int(cfg["min_headway_minutes"])  # TAGO has stray 1-minute "headways"
-
-    def headway(field):
-        minutes = positive_minutes(source.get(field))
-        return minutes if minutes is not None and minutes >= floor else None
-
-    weekday = headway("intervaltime")
-    evidence = "tago"
-    if first is None or weekday is None:
-        if cfg["unknown_service"] != "default":
-            return None
-        evidence = "default"
-        if first is None:
-            first, last = service_hours(
-                {
-                    "startvehicletime": cfg["default_first_bus"],
-                    "endvehicletime": cfg["default_last_bus"],
-                }
-            )
-        weekday = weekday or int(cfg["default_headway_minutes"])
-    headways = {key: headway(field) or weekday for key, _, _, field in DAY_TYPES}
-    return first, last, headways, evidence
+    labels = []
+    for day in ("wd", "sa", "su"):
+        if day in auth and len(auth[day]) > len(labels):
+            labels = list(auth[day])
+    if not labels and auth:
+        labels = list(next(iter(auth.values())))
+    paired = []
+    for i in range(n_dirs):
+        if i < len(labels):
+            label = labels[i]
+            paired.append({day: auth[day][label] for day in auth if label in auth[day]})
+        else:
+            paired.append({})
+    return paired
 
 
 def csv_text(header, rows):
@@ -249,12 +241,6 @@ def fetch_city(client, city, cfg, log):
             f"city {city}: {len(missing)} of {len(ids)} routes have no stop list (limit {allowed})"
         )
 
-    infos, info_failed = client.map_routes(
-        lambda rid: client.route_info(city, rid), ids, cfg["workers"]
-    )
-    if info_failed:
-        log(f"  city {city}: headway lookup failed for {len(info_failed)} routes")
-
     codes = {}
     try:
         for s in client.stops(city):
@@ -268,18 +254,41 @@ def fetch_city(client, city, cfg, log):
     return {
         "routes": route_rows,
         "stops": {rid: stop_lists[rid][0] for rid in ids if rid not in missing},
-        "infos": {rid: infos[rid][0] for rid in infos},
         "codes": codes,
         "missing": missing,
     }
 
 
+def _seg_km(city_stops):
+    """A seg_km(route_id, nodeord) -> km helper from a city's fetched stop rows."""
+    coords = {}
+    for rid, rows in city_stops.items():
+        m = {}
+        for r in rows:
+            with contextlib.suppress(KeyError, TypeError, ValueError):
+                m[int(r["nodeord"])] = (float(r["gpslati"]), float(r["gpslong"]))
+        coords[rid] = m
+
+    def seg_km(route_id, a):
+        m = coords.get(route_id, {})
+        if a in m and a + 1 in m:
+            return match.metres(m[a], m[a + 1]) / 1000.0
+        return 0.4
+
+    return seg_km
+
+
 def assemble(cities, cfg, today, publisher):
-    """Turn fetched city data into GTFS tables and the RT index. Pure; no network."""
-    # Start a day early so the feed is already in force wherever "today" is read.
+    """Turn fetched city data (+ its timetable and runtimes model) into GTFS tables
+    and the RT index. Pure; no network.
+
+    Each city dict may carry "timetable" ({route_key: {day: {label: [dep_min]}}} or
+    None) and "runtimes" (a runtimes.Model, or None). A route gets trips only when it
+    has both an authority timetable and the city has measured running times.
+    """
     start = (today - datetime.timedelta(days=1)).strftime("%Y%m%d")
     end = (today + datetime.timedelta(days=VALID_DAYS)).strftime("%Y%m%d")
-    agency, routes, trips, stop_times, freqs = [], [], [], [], []
+    agency, routes, trips, stop_times = [], [], [], []
     stops, services = {}, {}
     index = {
         "version": match.INDEX_VERSION,
@@ -294,96 +303,92 @@ def assemble(cities, cfg, today, publisher):
     for city, data in cities.items():
         agency_id = f"TAGO_{city}"
         agency.append([agency_id, data["name"], cfg["agency_url"], TZ, "ko"])
+        timetable = data.get("timetable") or {}
+        model = data.get("runtimes")
+        ready = model is not None and bool(model.segments)
         tally = {
             "routes": len(data["routes"]),
             "with_trips": 0,
             "no_stop_list": len(data["missing"]),
-            "no_service_info": 0,
-            "service_from_defaults": 0,
+            "no_timetable": 0,
+            "awaiting_runtimes": 0,
             "stop_rows_dropped": 0,
         }
         for row in data["routes"]:
             rid = text(row["routeid"])
             short_name, long_name = route_names(row)
             routes.append([rid, agency_id, short_name, long_name, text(row.get("routetp")), 3])
-            # Every route is indexed, with or without trips: the realtime side reports
-            # the ones it leaves out, and can poll them if asked to.
-            first, last = service_hours(row)
-            entry = {"city": city, "first": first, "last": last, "run": 0, "dirs": []}
+            first_h, last_h = service_hours(row)
+            entry = {"city": city, "first": first_h, "last": last_h, "run": 0, "dirs": []}
             index["routes"][rid] = entry
             if rid not in data["stops"]:
                 continue
             rows, dropped = valid_stop_rows(data["stops"][rid])
             tally["stop_rows_dropped"] += dropped
-            service = service_of(row, data["infos"].get(rid), cfg)
-            if service is None:
-                # No trips without service hours and a headway — but direction comes
-                # from the stop list, so live buses on this route can still carry it.
-                tally["no_service_info"] += 1
-                entry["dirs"] = [
-                    {"dir": d, "ords": [s["ord"] for s in drows], "stops": [s["id"] for s in drows]}
-                    for _, d, drows in split_directions(rows)
-                    if len(drows) >= 2
-                ]
-                continue
-            first, last, headways, evidence = service
-            entry["first"], entry["last"] = first, last
-            split = len(set(headways.values())) > 1
-            for code, direction_id, drows in split_directions(rows):
-                if len(drows) < 2:
-                    continue
-                offsets = nominal_offsets(drows)
-                entry["run"] = max(entry["run"], offsets[-1] // 60)
-                headsign = drows[-1]["name"]
-                variants = (
-                    [
-                        (f"{rid}_{code}_{key.upper()}", name, days, headways[key])
-                        for key, name, days, _ in DAY_TYPES
-                    ]
-                    if split
-                    else [(f"{rid}_{code}", "DAILY", EVERY_DAY, headways["wd"])]
-                )
-                for trip_id, service_id, days, headway in variants:
-                    services[service_id] = days
-                    trips.append([rid, service_id, trip_id, headsign, direction_id])
-                    for seq, (stop, offset) in enumerate(zip(drows, offsets), 1):
-                        when = hms(first * 60 + offset)
-                        stop_times.append([trip_id, when, when, stop["id"], seq, 0])
-                    # end_time is exclusive: a minute past the last bus, so a consumer
-                    # that expands headways never produces a departure after it
-                    freqs.append([trip_id, hms(first * 60), hms((last + 1) * 60), headway * 60, 0])
-                direction = {
-                    "dir": direction_id,
+            dirs = [(c, d, drows) for c, d, drows in split_directions(rows) if len(drows) >= 2]
+            for _, did, drows in dirs:
+                de = {
+                    "dir": did,
                     "ords": [s["ord"] for s in drows],
                     "stops": [s["id"] for s in drows],
-                    "offs": offsets,
-                    "headways": headways,
                 }
-                if split:
-                    direction["trip_ids"] = {
-                        key: f"{rid}_{code}_{key.upper()}" for key, _, _, _ in DAY_TYPES
-                    }
-                else:
-                    direction["trip_id"] = f"{rid}_{code}"
-                entry["dirs"].append(direction)
-                for stop in drows:
-                    code_ = data["codes"].get(stop["id"]) or stop["code"]
+                entry["dirs"].append(de)
+                for s in drows:
+                    code = data["codes"].get(s["id"]) or s["code"]
                     stops.setdefault(
-                        stop["id"],
-                        [
-                            stop["id"],
-                            code_,
-                            stop["name"],
-                            f"{stop['lat']:.6f}",
-                            f"{stop['lon']:.6f}",
-                        ],
+                        s["id"],
+                        [s["id"], code, s["name"], f"{s['lat']:.6f}", f"{s['lon']:.6f}"],
                     )
-                    index["stops"].setdefault(
-                        stop["id"], [round(stop["lat"], 6), round(stop["lon"], 6)]
+                    index["stops"].setdefault(s["id"], [round(s["lat"], 6), round(s["lon"], 6)])
+
+            key = crosswalk(short_name, timetable.keys()) if timetable else None
+            auth = timetable.get(key) if key else None
+            if not auth:
+                tally["no_timetable"] += 1
+                continue
+            if not ready:
+                tally["awaiting_runtimes"] += 1
+                continue
+
+            paired = pair_directions(len(dirs), auth)
+            all_deps = []
+            for (_, did, drows), deps_by_day, de in zip(dirs, paired, entry["dirs"]):
+                if not deps_by_day:
+                    continue
+                ords = [s["ord"] for s in drows]
+                dist_km = [
+                    match.metres(
+                        (drows[i]["lat"], drows[i]["lon"]),
+                        (drows[i + 1]["lat"], drows[i + 1]["lon"]),
                     )
-            if entry["dirs"]:
+                    / 1000.0
+                    for i in range(len(drows) - 1)
+                ]
+                offs = model.direction_offsets(rid, ords, dist_km)
+                de["offs"] = offs
+                entry["run"] = max(entry["run"], offs[-1] // 60)
+                headsign = drows[-1]["name"]
+                departures = {}
+                for day, deps in sorted(deps_by_day.items()):
+                    service_id, days = DAY_SERVICE[day]
+                    services[service_id] = days
+                    dep_list = []
+                    for i, dep_min in enumerate(sorted(set(deps))):
+                        trip_id = f"{rid}_{did}_{day}_{i}"
+                        trips.append([rid, service_id, trip_id, headsign, did])
+                        base = dep_min * 60
+                        for seq, (s, off) in enumerate(zip(drows, offs), 1):
+                            when = hms(base + off)
+                            stop_times.append(
+                                [trip_id, when, when, s["id"], seq, 1 if seq == 1 else 0]
+                            )
+                        dep_list.append([base, trip_id])
+                        all_deps.append(dep_min)
+                    departures[day] = sorted(dep_list)
+                de["departures"] = departures
+            if all_deps:
+                entry["first"], entry["last"] = min(all_deps), max(all_deps)
                 tally["with_trips"] += 1
-                tally["service_from_defaults"] += evidence == "default"
         index["cities"][str(city)] = {"name": data["name"], "routes": tally["routes"]}
         report[str(city)] = dict(tally, name=data["name"])
 
@@ -412,9 +417,6 @@ def assemble(cities, cfg, today, publisher):
         "stop_times.txt": csv_text(
             ["trip_id", "arrival_time", "departure_time", "stop_id", "stop_sequence", "timepoint"],
             stop_times,
-        ),
-        "frequencies.txt": csv_text(
-            ["trip_id", "start_time", "end_time", "headway_secs", "exact_times"], freqs
         ),
         "calendar.txt": csv_text(
             [
@@ -458,7 +460,7 @@ def assemble(cities, cfg, today, publisher):
 
 
 def has_trips(route):
-    return any("trip_id" in d or "trip_ids" in d for d in route.get("dirs", []))
+    return any("departures" in d for d in route.get("dirs", []))
 
 
 def guard_against_collapse(index, previous, cfg):
@@ -495,6 +497,8 @@ def main():
     client = tago.Client(key, cfg["max_requests_per_second"])
     index_path = os.path.join(config.FEED_DIR, "route_index.json")
     previous = match.load_index(index_path)
+    log_dir = cfg["positions_log_dir"] or os.path.join(config.FEED_DIR, "history")
+    cache_dir = cfg["runtimes_cache_dir"] or os.path.join(config.FEED_DIR, "runtimes")
     log = print
 
     try:
@@ -509,18 +513,26 @@ def main():
         for city in cfg["cities"]:
             data = fetch_city(client, city, cfg, log)
             data["name"] = names.get(city) or tago.METRO_NAMES.get(city, f"City {city}")
+            data["runtimes"] = runtimes.load_or_compute(
+                city, log_dir, cache_dir, int(cfg["runtimes_days"]), seg_km=_seg_km(data["stops"])
+            )
+            data["timetable"] = timetables.load(city, cfg, client)
             cities[city] = data
+            tt = len(data["timetable"] or {})
+            seg = len((data["runtimes"] and data["runtimes"].segments) or {})
             log(
                 f"[{city:>5}] {data['name']}: {len(data['routes'])} routes, "
-                f"{len(data['missing'])} without a stop list"
+                f"{len(data['missing'])} without a stop list; timetable routes={tt}, "
+                f"measured routes={seg}"
             )
         today = datetime.datetime.now(rt.KST).date()
         files, index, report = assemble(cities, cfg, today, publisher_identity(cfg))
         if not any(r["with_trips"] for r in report.values()):
-            raise BuildRejected(
-                "TAGO gives none of these routes both service hours and a headway, so there "
-                "are no trips to publish. Set `unknown_service: default` in config.yml to "
-                "build trips from the declared defaults instead."
+            log(
+                "NOTE: no route got trips yet — either no configured city publishes an "
+                "authority timetable, or the realtime history has not measured running "
+                "times (let build_rt run for a day, then rebuild). Publishing routes, "
+                "stops and the index so realtime still carries directions; nothing invented."
             )
         guard_against_collapse(index, previous, cfg)
     except (tago.TagoError, BuildRejected) as e:
@@ -529,8 +541,8 @@ def main():
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        for name, data in files.items():
-            z.writestr(name, data)
+        for name, body in files.items():
+            z.writestr(name, body)
     rt.write_atomic(os.path.join(config.FEED_DIR, "gtfs.zip"), buf.getvalue())
     rt.write_atomic(index_path, json.dumps(index, ensure_ascii=False, separators=(",", ":")))
     summary = {
@@ -547,8 +559,9 @@ def main():
     for city, r in report.items():
         print(
             f"[{city:>5}] {r['name']}: {r['with_trips']} of {r['routes']} routes with trips "
-            f"({r['no_service_info']} lack service hours or headway, "
-            f"{r['no_stop_list']} lack a stop list, {r['service_from_defaults']} from defaults)"
+            f"({r['no_timetable']} have no authority timetable, "
+            f"{r['awaiting_runtimes']} await measured running times, "
+            f"{r['no_stop_list']} lack a stop list)"
         )
     print(
         f"Wrote feed/gtfs.zip and feed/route_index.json "

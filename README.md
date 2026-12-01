@@ -13,41 +13,48 @@ conversion; the feed says so in `feed_info.txt`.
 
 | File | Contents |
 |---|---|
-| `gtfs.zip` | Routes, stops (with rider-facing stop numbers in `stop_code`), and one frequency-based trip per route and direction |
+| `gtfs.zip` | Routes, stops (with rider-facing stop numbers in `stop_code`), and — for cities that publish an authority timetable — one real scheduled trip per published departure |
 | `vehiclePositions.pb` | GTFS-realtime VehiclePositions, all configured cities (`city/<code>.pb` per city) |
 | `route_index.json` | What the realtime side needs to place buses on trips; written by the static build |
 | `status.json`, `static_status.json` | Counts, call usage, sweep duration, what was left out and why |
+| `feed/history/`, `feed/runtimes/` | Working data: the realtime position log, and the inter-stop running times measured from it |
 
-**What is real and what is nominal.** TAGO is a real-time system, not a timetable. It
-gives each route's ordered stops, its first and last bus, and — for some cities — its
-headway. So:
+**Where the schedule comes from.** TAGO is a real-time system, not a timetable: it gives
+each route's ordered stops and its first and last bus, but no per-trip schedule. So this
+feed draws on two sources and invents nothing:
 
-- Routes, stops, stop order and service hours are TAGO's. Headways are TAGO's where it
-  publishes them (weekday / Saturday / Sunday get separate trips when they differ).
-- Trips are **frequency-based** (`frequencies.txt`, `exact_times=0`). Stop times are
-  nominal offsets (distance ÷ 22 km/h) marked approximate (`timepoint=0`). There is no
-  timetable to copy, and none is invented.
-- A route for which TAGO gives no service hours or no headway is published **without
-  trips**, and its buses are left out of the realtime feed: nothing in the static feed
-  could anchor them. Set `unknown_service: default` in `config.yml` to fill such gaps
-  from declared defaults instead, or `poll_routes_without_trips: true` to publish those
-  buses with route and direction only. If no route at all would get a trip, the build
-  refuses and says so.
-- There is no `shapes.txt`. TAGO has no route geometry, and straight lines between stops
-  are worse than letting the consumer match its own.
+- **Departures come from an authority.** Some cities publish the actual bus timetable as
+  open data — a file on data.go.kr, or a city BIS API (see
+  [`src/timetables.py`](src/timetables.py) and [`timetables/`](timetables/)). Where one
+  exists, the build writes one real trip per published departure, per direction, per
+  service day (weekday / Saturday / Sunday). Korean rider apps show these same timetables;
+  this feed reads them from the authority, not from an app.
+- **Interior stop times are measured.** The authority gives when a trip leaves its first
+  stop, not the time at every stop. Those are measured from how real buses move: each
+  realtime sweep logs every bus's stop-order number, and [`src/runtimes.py`](src/runtimes.py)
+  turns that history into per-segment running times (a median, with a city-median-speed
+  fallback for segments not yet observed). Never a fixed speed; `timepoint=0` marks them
+  approximate and the first stop of each trip is a timepoint.
+- **No authority timetable → no trips.** A route whose city publishes no timetable is
+  published with its routes and stops but no trips, and its buses carry route and
+  direction only (`poll_routes_without_trips: true` keeps polling them). Trips also appear
+  only once the realtime history has measured running times — expect a day or so after
+  first deploy. If no route at all would get a trip, the build refuses and says so.
+- There is no `frequencies.txt` and no `shapes.txt`. Korean city-bus service is dispatch-
+  based, not headway-based (on one city's own timetable, 98 % of route-directions have
+  irregular gaps no single headway could reproduce), so a frequency would be a fiction;
+  and TAGO has no route geometry, so a consumer is better matching shapes itself.
 
-**How a bus is placed on a trip.** TAGO reports, for each bus, its route, the stop it
-most recently reached and that stop's order number on the route. The static build
-records the same order numbers, so direction and `stop_sequence` are read off directly.
-Each placed bus carries `trip_id`, `route_id`, `direction_id`, a `start_date` /
-`start_time`, and `schedule_relationship = UNSCHEDULED`, as the GTFS-realtime reference
-asks for frequency-based trips. The start time is the departure slot on the route's
-headway grid (first bus, first bus + headway, …) nearest to when the bus left its first
-stop, and no two buses share a slot — so every bus is a distinct trip instance, also
-for consumers that expand `frequencies.txt` into departures. Because TAGO names the stop
-last *reached*, the feed reports `STOPPED_AT` / `INCOMING_AT` that stop or
-`IN_TRANSIT_TO` the next one, according to where the bus actually is. A bus on a scheduled route that cannot be placed is published with `route_id` only
-rather than on a guessed trip.
+**How a live bus is placed on a trip.** TAGO reports, for each bus, its route, the stop it
+most recently reached and that stop's order number. The static build records the same
+order numbers, so direction and `stop_sequence` are read off directly. Each placed bus
+carries `trip_id`, `route_id`, `direction_id`, `start_date` / `start_time` and
+`schedule_relationship = SCHEDULED`: the run is matched to the authority departure nearest
+to when it left its first stop (estimated with the measured running time), and no two buses
+share a departure. Because TAGO names the stop last *reached*, the feed reports
+`STOPPED_AT` / `INCOMING_AT` that stop or `IN_TRANSIT_TO` the next, according to where the
+bus actually is. A bus that cannot be placed on a trip is published with `route_id` (and
+direction, where the route runs one way) rather than on a guessed trip.
 
 ## Freshness is set by your call allowance
 
@@ -119,14 +126,17 @@ one — not a live feed.
 
 ```bash
 export TAGO_KEY=your_service_key
-python3 build_static.py          # once a day (cron); writes feed/gtfs.zip + route_index.json
-python3 server.py --port 8103    # sweeps in a loop and serves the latest snapshot
+python3 scripts/fetch_timetables.py   # once (yearly): authority timetables -> timetables/
+python3 server.py --port 8103         # sweeps in a loop, logs positions, serves the snapshot
+python3 build_static.py               # once a day (cron); needs some sweep history first
 # GET /vehiclePositions.pb  /city/<code>.pb  /status  /gtfs.zip
 ```
 
-The server answers conditional requests (`ETag`, `Last-Modified` → `304`) and gzip, and
-picks up a rebuilt static index without a restart. Python 3.9+, standard library only —
-no `pip install`.
+Run the server (or `build_rt.py`) first so it accumulates the realtime position history
+`build_static.py` measures running times from — scheduled trips appear a day or so after a
+cold start. The server answers conditional requests (`ETag`, `Last-Modified` → `304`) and
+gzip, and picks up a rebuilt static index without a restart. Python 3.9+, standard library
+only — no `pip install`.
 
 ## Failing safely
 
@@ -153,33 +163,28 @@ with an environment variable `TAGO_<SETTING>`; `BUILD_CITIES=21,22` overrides th
 
 ## Known limits
 
-- **Service hours and headways are only as good as TAGO's, and that varies by city.**
-  Checked in December 2026 (headways on a sample of 12 routes, except where a full
-  build was run):
-
-  | City | Routes with first/last bus time | Routes with a headway |
-  |---|---|---|
-  | Daejeon | 123 of 123 | 123 of 123 |
-  | Incheon | 363 of 363 | 12 of 12 sampled (one says 1 minute) |
-  | Busan | 303 of 303 | 10 of 12 sampled — nine say exactly 10 minutes, which looks like a placeholder |
-  | Ulsan | 509 of 527 | 9 of 12 sampled |
-  | Gwangju | 131 of 367 | 5 of 12 sampled |
-  | Daegu | 216 of 232 | 0 of 232 |
-  | Sejong | 138 of 139 | 0 of 12 sampled |
-  | Jeju | 0 of 986 | 0 of 12 sampled |
-
-  With the default `unknown_service: skip`, a route missing either gets no trips. A
-  headway under 2 minutes is treated as missing.
-- Several cities publish no direction code; a route there is one trip covering the
-  whole run, and `direction_id` is always 0.
+- **Scheduled trips exist only for cities that publish an authority timetable.** Built in
+  so far: **Gwangju** (weekday + holiday XLSX on data.go.kr) and **Ulsan** (BIS API —
+  needs the key subscribed to dataset 15052669). More cities publish machine-readable
+  timetables — Jeju, Mokpo, Naju, Paju, Chungju, Danyang, Tongyeong, Changnyeong, Hadong,
+  Andong — and can be added as adapters in [`src/timetables.py`](src/timetables.py).
+  Everywhere else (Busan, Daegu, Incheon, Daejeon, Sejong, Gyeonggi) TAGO offers only
+  first/last + headway, so this feed carries those cities' routes, stops and realtime but
+  no trips. (National timetable coverage is mapped in the project notes.)
+- **Interior running times are measured, so they improve with time** and stay approximate
+  (`timepoint=0`). Right after deploy, before any realtime history exists, even a
+  timetabled city has no trips — let `build_rt.py` run for a day, then rebuild.
+- The crosswalk from a city's timetable to TAGO routes is by route number; a few routes
+  per city (variants, or express lines that share a number) may not match and get no trips.
+- Where a city publishes no direction code (e.g. Gwangju), a route is a single direction
+  and only that direction's authority departures are used; `direction_id` is 0.
 - Some cities register each variant of a line as a separate route with the same number.
-  They are published as TAGO has them. Where the variant is appended in square brackets
-  (`101[…]`), the number becomes `route_short_name` and the variant `route_long_name`.
+  Where the variant is appended in square brackets (`101[…]`), the number becomes
+  `route_short_name` and the variant `route_long_name`.
 - Daegu's reported positions are the coordinates of the last stop reached, not GPS.
-- `start_time` is an estimate from nominal running times; it identifies the bus's run,
-  not a published departure.
-- Holidays run on the ordinary weekday/Saturday/Sunday pattern, because TAGO publishes no
-  holiday calendar.
+- `start_time` is the real published departure the run was matched to; `start_date` is its
+  service day. Holidays follow the authority's holiday timetable where it publishes one
+  (Gwangju), otherwise the weekday/Saturday/Sunday pattern.
 
 ## Development
 
